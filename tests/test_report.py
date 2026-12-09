@@ -1,10 +1,13 @@
-"""Regression tests for Markdown report table/row content.
+"""Report generation: verdicts, Markdown sections, table-row regressions, comparison.
 
-Catches the P1/P2 bugs where summary table rows were truncated by ternary
-operator precedence and TTFT rows leaked across modes.
+Consolidates the former test_new_features.TestReport and test_report_regression
+into one report-focused module with a single shared scenario fixture.
 """
 
 from __future__ import annotations
+
+import json
+import os
 
 
 def _scenario_result(num_users=2, ttft_p50=300.0, thru=45.0):
@@ -16,7 +19,10 @@ def _scenario_result(num_users=2, ttft_p50=300.0, thru=45.0):
         "summary": {"mode": "scenario", "total_compactions": 0},
         "users": [
             {"user_id": i, "aggregate": {
-                "ttft": {"P50": ttft_p50 + i * 100},
+                "ttft": {
+                    "P50": ttft_p50 + i * 100, "avg": ttft_p50 + 50,
+                    "min": ttft_p50, "max": ttft_p50 + 200, "N": 10,
+                },
                 "tpot": {"P50": 15.0},
                 "e2e_latency": {"P50": 1500.0},
                 "throughput_tok_s": thru - i * 5,
@@ -40,6 +46,78 @@ def _hitrate_result():
                     "tpot": {"P50": 2.0}},
         "timing": {"setup_time_s": 1.0, "bench_time_s": 5.0},
     }
+
+
+class TestVerdict:
+    def test_verdict_good(self):
+        from echobench.report import compute_verdict
+        r = _scenario_result(ttft_p50=500.0, thru=45.0)
+        v = compute_verdict(r)
+        assert v["overall"] == "GOOD"
+        assert v["ttft_grade"] == "GOOD"
+        assert v["toks_grade"] == "GOOD"
+
+    def test_verdict_marginal(self):
+        from echobench.report import compute_verdict
+        r = _scenario_result(ttft_p50=5000.0, thru=20.0)
+        v = compute_verdict(r)
+        assert v["overall"] == "MARGINAL"
+
+    def test_verdict_poor(self):
+        from echobench.report import compute_verdict
+        r = _scenario_result(ttft_p50=25000.0, thru=3.0)
+        v = compute_verdict(r)
+        assert v["overall"] == "POOR"
+
+    def test_generate_report_markdown(self):
+        from echobench.report import generate_report
+        r = _scenario_result()
+        md = generate_report(r)
+        assert "# EchoBench Benchmark Report" in md
+        assert "Verdict" in md
+        assert "## Summary" in md
+        assert "## Methodology" in md
+
+    def test_generate_report_to_file(self, tmp_path):
+        from echobench.report import generate_report
+        r = _scenario_result()
+        path = str(tmp_path / "report.md")
+        generate_report(r, output_path=path)
+        assert os.path.exists(path)
+        with open(path, encoding="utf-8") as f:
+            md = f.read()
+        assert "# EchoBench Benchmark Report" in md
+
+    def test_generate_comparison(self):
+        from echobench.report import generate_comparison
+        r_a = _scenario_result(ttft_p50=300.0, thru=45.0)
+        r_b = _scenario_result(ttft_p50=800.0, thru=25.0)
+        md = generate_comparison(r_a, r_b, "Before", "After")
+        assert "# EchoBench Comparison Report" in md
+        assert "Before" in md
+        assert "After" in md
+        assert "Delta" in md
+
+    def test_hitrate_verdict(self):
+        from echobench.report import compute_verdict
+        # measured 0.70 vs target 0.80: 0.70 >= 0.64 (=0.80*0.80) but < 0.76 (=0.80*0.95) → MARGINAL
+        r = {
+            "summary": {"mode": "hitrate", "target_hit_rate": 0.8, "measured_hit_rate": 0.70,
+                        "ttft": {"P50": 500.0}},
+            "config": {}, "timing": {},
+        }
+        v = compute_verdict(r)
+        assert v["overall"] == "MARGINAL"
+        assert v["measured_hit_rate"] == 0.70
+
+    def test_load_result(self, tmp_path):
+        from echobench.report import load_result
+        r = _scenario_result()
+        path = str(tmp_path / "result.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(r, f)
+        loaded = load_result(path)
+        assert loaded["summary"]["mode"] == "scenario"
 
 
 class TestReportRows:
@@ -149,41 +227,3 @@ class TestCompareRows:
         }
         md = generate_comparison(_scenario_result(), trace_res, "scen", "trace")
         assert "100.0" in md  # trace replay decode surfaced
-
-
-class TestConfigLayering:
-    def test_env_overrides_non_none_defaults(self, monkeypatch):
-        monkeypatch.setenv("ECHOBENCH_MODE", "hitrate")
-        monkeypatch.setenv("ECHOBENCH_MAX_TURNS", "42")
-        from echobench.config import build_config
-        c = build_config({})
-        assert c.mode == "hitrate"
-        assert c.max_turns == 42
-
-    def test_cli_explicit_beats_env(self, monkeypatch):
-        monkeypatch.setenv("ECHOBENCH_MODE", "hitrate")
-        from echobench.config import build_config
-        c = build_config({"mode": "scenario"})
-        assert c.mode == "scenario"
-
-    def test_yaml_hyphen_keys_normalized(self, tmp_path):
-        y = tmp_path / "c.yaml"
-        y.write_text("max-turns: 77\ncontext-profile: long\n")
-        from echobench.config import build_config
-        c = build_config({}, yaml_path=str(y))
-        assert c.max_turns == 77
-        assert c.context_profile == "long"
-
-    def test_yaml_unknown_key_warns(self, tmp_path):
-        y = tmp_path / "c.yaml"
-        y.write_text("num_requsts: 9\nmode: scenario\n")
-        from echobench.config import build_config
-        c = build_config({}, yaml_path=str(y))
-        assert c.num_requests == 100  # unknown key ignored, defaults intact
-
-    def test_env_optional_float_coercion(self, monkeypatch):
-        monkeypatch.setenv("ECHOBENCH_HIT_RATE", "0.5")
-        from echobench.config import build_config
-        c = build_config({})
-        assert c.hit_rate == 0.5
-        assert isinstance(c.hit_rate, float)
