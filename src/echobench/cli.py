@@ -67,11 +67,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Total prompt length per request = shared prefix + boundary + unique suffix.")
     g.add_argument("--output-len", type=int, default=128,
                    help="Generated tokens per request (the prefill phase uses 1).")
-    g.add_argument("--prefix-len", type=int, default=0,
-                   help="Shared-prefix length in tokens (0 = derive it from --hit-rate).")
+    g.add_argument("--prefix-len", type=int, default=None,
+                   help="Shared-prefix length in tokens (unset = derive it from "
+                        "--hit-rate; 0 = cold-cache baseline, no shared prefix).")
     g.add_argument("--hit-rate", type=float, default=None,
-                   help="Target shared fraction 0..1; derives --prefix-len. Mutually "
-                        "exclusive with --prefix-len.")
+                   help="Target shared fraction in [0,1); derives --prefix-len. "
+                        "0 = cold-cache baseline. Mutually exclusive with --prefix-len.")
     g.add_argument("--prefix-num", type=int, default=1,
                    help="Number of distinct prefixes; requests per prefix = N//prefix-num.")
     g.add_argument("--prefill", action="store_true", default=True,
@@ -161,6 +162,15 @@ def build_parser() -> argparse.ArgumentParser:
                    help="'live' (recommended): feeds actual server responses into the "
                         "next turn's history, ensuring KV-cache prefix alignment. "
                         "'verbatim': sends each entry's messages as-is.")
+    g.add_argument("--replay-schedule", type=str, default="asap",
+                   choices=["asap", "recorded"],
+                   help="'asap': concurrency/rate-driven. 'recorded': release each "
+                        "request at its original recorded_at offset (open-loop, "
+                        "ignores --concurrency; requires --history-mode verbatim "
+                        "and recorded_at timestamps in the recording).")
+    g.add_argument("--default-max-tokens", type=int, default=1024,
+                   help="Replay fallback when an entry has neither max_tokens nor "
+                        "max_completion_tokens (a warning is logged per entry).")
 
     # ── Trace mode configuration ──
     g = parser.add_argument_group("Trace Mode (only with --mode trace)")
@@ -336,8 +346,15 @@ def parse_args(argv: list[str] | None = None) -> BenchmarkConfig:
     parser = build_parser()
     args = parser.parse_args(argv)
     # Validate prefix-len / hit-rate mutual exclusivity.
-    if getattr(args, "prefix_len", 0) and getattr(args, "hit_rate", None) is not None:
+    if getattr(args, "prefix_len", None) is not None and getattr(args, "hit_rate", None) is not None:
         parser.error("--prefix-len and --hit-rate are mutually exclusive; specify one.")
+    if getattr(args, "replay_schedule", "asap") == "recorded":
+        if getattr(args, "history_mode", "live") != "verbatim":
+            parser.error("--replay-schedule recorded requires --history-mode verbatim "
+                         "(live history is sequential by design).")
+        if getattr(args, "request_rate", 0.0):
+            parser.error("--replay-schedule recorded and --request-rate are mutually "
+                         "exclusive (two pacing mechanisms).")
 
     # Build the CLI-override dict: only arguments the user *actually* passed,
     # so argparse defaults don't clobber ECHOBENCH_* env vars / YAML values.
@@ -556,11 +573,34 @@ def main():
                 api_key=config.api_key, timeout=config.request_timeout,
                 concurrency=config.concurrency, history_mode=config.history_mode,
                 request_rate=config.request_rate, rate_seed=0,
+                default_max_tokens=config.default_max_tokens,
+                schedule=config.replay_schedule,
             )
+
+            # Engine-side metrics around the replay (same start/end delta
+            # method as the benchmark modes). PD deployments: attach only
+            # the prefill endpoint — P and D both report prompt counters and
+            # the poller SUMS endpoints, which would double the denominator.
+            poller = None
+            metrics_start = None
+            if config.metrics_endpoint:
+                from echobench.system_metrics import SystemMetricsPoller
+                poller = SystemMetricsPoller(
+                    endpoint=config.metrics_endpoint,
+                    interval=config.metrics_interval,
+                    backend=config.backend,
+                )
+                metrics_start = await poller.snapshot()
+
             results = await player.replay(entries)
             await player.close()
 
             summary = summarize_replay(results)
+            if poller is not None:
+                metrics_end = await poller.snapshot()
+                delta = poller.compute_prefix_cache_delta(metrics_start, metrics_end)
+                if delta:
+                    summary["prefix_cache"] = delta
             result = {
                 "config": config.to_dict(),
                 "summary": summary,
@@ -570,6 +610,7 @@ def main():
                         "ttft_ms": r.ttft_ms, "e2e_ms": round(r.e2e_ms, 3),
                         "input_tokens": r.input_tokens, "output_tokens": r.output_tokens,
                         "itl_count": len(r.itl_values),
+                        "rate_skew_ms": r.rate_skew_ms,
                         "error": r.error,
                     }
                     for r in results
@@ -604,9 +645,19 @@ def main():
                 achieved = summary["total_requests"] / bench_s if bench_s else 0
                 print(f"  Rate:         {config.request_rate:g} req/s target, "
                       f"{achieved:.2f} achieved (open-loop)")
+            if config.request_rate > 0 or config.replay_schedule == "recorded":
                 if summary.get("rate_skew_avg_ms") is not None:
-                    print(f"  Rate skew:    avg {summary['rate_skew_avg_ms']:.1f}ms / "
+                    label = ("Sched lag" if config.replay_schedule == "recorded"
+                             else "Rate skew")
+                    print(f"  {label}:    avg {summary['rate_skew_avg_ms']:.1f}ms / "
                           f"max {summary['rate_skew_max_ms']:.1f}ms")
+            pc = summary.get("prefix_cache") or {}
+            if pc.get("prefix_cache_token_hit_rate") is not None:
+                print(f"  Engine hit:   {pc['prefix_cache_token_hit_rate'] * 100:.2f}% "
+                      f"({pc.get('prefix_cache_hit_tokens_delta', 0):,.0f} / "
+                      f"{pc.get('prefix_cache_query_tokens_delta', 0):,.0f} tokens)")
+            elif config.metrics_endpoint:
+                print("  Engine hit:   N/A (no counter delta)")
             print(f"  TTFT P50:     {summary['ttft_p50_ms']:.1f}ms"
                   if summary.get('ttft_p50_ms') else "  TTFT P50:     N/A")
             print(f"  TTFT P95:     {summary['ttft_p95_ms']:.1f}ms"
@@ -770,8 +821,8 @@ def main():
                         "ttft_ms": r.ttft_ms, "e2e_ms": round(r.e2e_ms, 3),
                         "input_tokens": r.input_tokens, "output_tokens": r.output_tokens,
                         "itl_count": len(r.itl_values),
-                        "error": r.error, "status_code": r.status_code,
                         "rate_skew_ms": r.rate_skew_ms,
+                        "error": r.error, "status_code": r.status_code,
                     }
                     for r in replayed
                 ]

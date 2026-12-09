@@ -172,7 +172,9 @@ echobench --mode hitrate \
   --reset-cache
 ```
 
-The summary prints **TARGET vs MEASURED** hit rate (measured from `vllm:prefix_cache_hits_total`/`queries_total` deltas) plus a per-engine breakdown.
+The summary prints **TARGET vs MEASURED** hit rate (measured from the backend's token counters — `vllm:prefix_cache_hits_total`/`queries_total` or `sglang:cached_tokens_total`/`prompt_tokens_total` — as start/end deltas) plus a per-engine breakdown.
+
+`--hit-rate 0` (or `--prefix-len 0`) builds a **cold-cache baseline**: no shared prefix, no prefill phase, every request unique.
 
 ### slo — max concurrency under SLO
 
@@ -274,6 +276,8 @@ echobench --mode record --upstream-endpoint http://localhost:8000 \
   --proxy-port 9090 --recording session.jsonl
 
 # Point Claude Code at the proxy, work for a while, Ctrl+C.
+# On shutdown the proxy prints a Record Complete summary (entries / success /
+# errors / token totals / TTFT) and writes session.jsonl.summary.json.
 # Terminal 2: replay the recording against any endpoint with live history.
 echobench --mode replay \
   --recording session.jsonl \
@@ -281,6 +285,21 @@ echobench --mode replay \
   --tokenizer /mnt/model/Qwen3-32B \
   --history-mode live
 ```
+
+Replay extras:
+
+- **Original timeline** — every recorded entry carries `recorded_at` (arrival
+  time at the proxy). `--replay-schedule recorded --history-mode verbatim`
+  releases each request at its original offset (open-loop, ignores
+  `--concurrency`), reproducing the production arrival rhythm; the summary
+  reports the scheduling lag.
+- **Engine-side hit rate** — pass `--metrics-endpoint ... --backend sglang|vllm`
+  to replay and it snapshots the counters around the run, printing the measured
+  prefix-cache hit rate. PD deployments: attach only the prefill endpoint
+  (P and D both report prompt counters and endpoints are summed).
+- **Output-length fallback** — entries with neither `max_tokens` nor
+  `max_completion_tokens` fall back to `--default-max-tokens` (default 1024)
+  with a per-entry warning instead of silently inflating output.
 
 ### report & compare
 
@@ -389,7 +408,7 @@ echobench --mode scenario --system-prefix-tokens 28000 \
 | slo | `--slo <metric>.<agg><sep><ms>` (repeatable; ttft/tpot/e2e × avg/min/max/p25…p99.9; `<sep>` = `:`/`=`/`<=`/`<`/`>=`/`>`/`le`/`lt`/`ge`/`gt`), or legacy `--slo-ttft-ms/--slo-tpot-ms --slo-percentile`; `--slo-error-rate --slo-min-users --slo-max-users --slo-step-*` |
 | agent | `--agent-tasks --agent-task-file --agent-max-steps --agent-max-tokens --agent-shell-timeout --agent-workdir` |
 | record | `--upstream-endpoint --proxy-port --recording --upstream-api` |
-| replay | `--recording --history-mode live\|verbatim` |
+| replay | `--recording --history-mode live\|verbatim --replay-schedule asap\|recorded --default-max-tokens` |
 | trace | `--trace-file --cache-budget-tokens/--cache-budget-gb --eviction-policy --trace-block-size --budget-sweep --trace-users --kv-bytes-per-token --model-context-length` |
 | Shared concurrency | `--concurrency` (request-level: hitrate/replay/trace); `--trace-users` (session-level: trace) |
 | Metrics | `--metrics-endpoint` (repeatable / comma-separated; `name=url` labels) `--metrics-interval --metrics-samples --reset-cache --backend` |

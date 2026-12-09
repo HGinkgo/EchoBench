@@ -258,8 +258,8 @@ class BenchmarkConfig:
     num_requests: int = 100        # total measure-phase requests
     input_len: int = 1024          # total prompt length (prefix + boundary + suffix)
     output_len: int = 128          # generation length per request
-    prefix_len: int = 0            # shared-prefix length (0 = derive from hit_rate)
-    hit_rate: Optional[float] = None  # target fraction that's shared (0..1); derives prefix_len
+    prefix_len: Optional[int] = None  # shared-prefix length (None = derive from hit_rate; 0 = cold baseline)
+    hit_rate: Optional[float] = None  # target fraction that's shared [0,1); derives prefix_len
     prefix_num: int = 1            # number of DISTINCT prefixes (requests-per-prefix = N//prefix_num)
     prefill: bool = True           # inject prefixes into cache before measuring
     concurrency: int = 1           # in-flight requests during measure phase (closed-loop)
@@ -304,6 +304,8 @@ class BenchmarkConfig:
     # ── Replay mode configuration (only with --mode replay) ──
     # 'recording' is shared with record mode (the JSONL path).
     history_mode: str = "live"  # "live" (recommended) or "verbatim"
+    replay_schedule: str = "asap"  # "asap" or "recorded" (original arrival timeline)
+    default_max_tokens: int = 1024  # fallback when an entry has no max-output field
 
     # ── Trace mode configuration (only with --mode trace) ──
     # Loads a kvcache.ai-format JSONL trace (hash_ids + input_length) and
@@ -554,12 +556,18 @@ class BenchmarkConfig:
                     f"hitrate: prefix_num ({self.prefix_num}) must be <= "
                     f"num_requests ({self.num_requests})."
                 )
-            if self.hit_rate is not None and not (0.0 < self.hit_rate < 1.0):
-                problems.append("hitrate: hit_rate must be in (0, 1).")
+            if self.hit_rate is not None and not (0.0 <= self.hit_rate < 1.0):
+                problems.append("hitrate: hit_rate must be in [0, 1).")
             plen = self.prefix_len
-            if plen == 0 and self.hit_rate is not None:
+            if plen is None and self.hit_rate is not None:
                 plen = int(self.input_len * self.hit_rate)
-            if plen > 0 and self.input_len - plen - BOUNDARY_TOKENS < 1:
+            if plen is None:
+                problems.append(
+                    "hitrate: specify either --prefix-len or --hit-rate (in [0,1))."
+                )
+            elif plen < 0:
+                problems.append("hitrate: prefix_len must be >= 0.")
+            if plen is not None and plen > 0 and self.input_len - plen - BOUNDARY_TOKENS < 1:
                 problems.append(
                     f"hitrate: input_len ({self.input_len}) too small for "
                     f"prefix_len ({plen}) + boundary ({BOUNDARY_TOKENS})."
@@ -590,6 +598,15 @@ class BenchmarkConfig:
                 problems.append("replay: --recording (JSONL path) is required.")
             if self.history_mode not in ("live", "verbatim"):
                 problems.append(f"replay: history_mode must be 'live' or 'verbatim', got {self.history_mode!r}.")
+            if self.replay_schedule not in ("asap", "recorded"):
+                problems.append(f"replay: replay_schedule must be 'asap' or 'recorded', got {self.replay_schedule!r}.")
+            if self.replay_schedule == "recorded":
+                if self.history_mode != "verbatim":
+                    problems.append("replay: --replay-schedule recorded requires --history-mode verbatim.")
+                if self.request_rate > 0:
+                    problems.append("replay: --replay-schedule recorded and --request-rate are mutually exclusive.")
+            if self.default_max_tokens < 1:
+                problems.append("replay: default_max_tokens must be >= 1.")
         if self.mode == "trace":
             if not self.trace_file:
                 problems.append("trace: --trace-file (JSONL path) is required.")

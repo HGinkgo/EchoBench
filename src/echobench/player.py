@@ -190,7 +190,8 @@ class ReplayPlayer:
                  timeout: int = 600, concurrency: int = 1,
                  history_mode: str = "live", active_users: int = 1,
                  default_max_tokens: int = 1024,
-                 request_rate: float = 0.0, rate_seed: int = 0):
+                 request_rate: float = 0.0, rate_seed: int = 0,
+                 schedule: str = "asap"):
         self.endpoint = endpoint
         self.model = model
         self.api_key = api_key
@@ -202,6 +203,9 @@ class ReplayPlayer:
         # Open-loop pacing (requests/second, Poisson inter-arrival). 0 = off.
         self.request_rate = request_rate
         self._rate_seed = rate_seed
+        # "asap" = concurrency/rate-driven; "recorded" = release each request
+        # at its original recorded_at offset (open-loop, ignores concurrency).
+        self.schedule = schedule
         self._limiter = None
         self._client = None
         self._live_responses: List[str] = []
@@ -259,6 +263,16 @@ class ReplayPlayer:
         else:
             requests = [extract_request(e) for e in entries]
 
+        if self.schedule == "recorded":
+            stamps = [e.get("recorded_at") for e in entries]
+            if not any(isinstance(s, (int, float)) for s in stamps):
+                logger.warning(
+                    "No recorded_at timestamps in this recording (old format?); "
+                    "falling back to asap scheduling."
+                )
+            else:
+                return await self._replay_on_recorded_timeline(entries, requests)
+
         results: List[ReplayResult] = []
         sem = asyncio.Semaphore(self.concurrency)
         open_loop = self.request_rate > 0
@@ -304,8 +318,90 @@ class ReplayPlayer:
 
         return results
 
+    async def _warmup_client(self):
+        """One throwaway request through the real client against a local
+        ephemeral server, so first-request lazy costs land outside the
+        measured timeline."""
+        import contextlib
+
+        client = await self._get_client()
+
+        async def _handle(reader, writer):
+            with contextlib.suppress(Exception):
+                await reader.read(65536)
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"
+                             b"Connection: close\r\n\r\n")
+                await writer.drain()
+            writer.close()
+
+        server = await asyncio.start_server(_handle, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            with contextlib.suppress(Exception):
+                async with client.stream(
+                    "POST", f"http://127.0.0.1:{port}/", json={}
+                ) as resp:
+                    await resp.aread()
+        finally:
+            server.close()
+            with contextlib.suppress(Exception):
+                await server.wait_closed()
+
+    async def _replay_on_recorded_timeline(
+        self, entries: List[Dict], requests: List[ReplayRequest]
+    ) -> List[ReplayResult]:
+        """Open-loop replay on the original arrival timeline.
+
+        Each request is released at its ``recorded_at`` offset from the first
+        recorded arrival — no concurrency cap, no rate limiter: the point is
+        to reproduce the production arrival rhythm exactly. Entries without a
+        timestamp are released immediately. ``rate_skew_ms`` carries the
+        scheduling lag (actual release − scheduled slot).
+        """
+        stamps = [e.get("recorded_at") for e in entries]
+        valid = [s for s in stamps if isinstance(s, (int, float))]
+        t0 = min(valid)
+        # Warm up the FULL httpx request path before the timeline starts:
+        # the first request lazy-imports the async HTTP/1.1 stack, and that
+        # synchronous cost blocks the loop (~20-100ms), delaying every later
+        # release. Pre-imports alone are not enough — exercise a real request
+        # against a throwaway in-process server (never the target endpoint,
+        # so the workload and its metrics stay untouched).
+        await self._warmup_client()
+        from echobench.translators import normalize_endpoint
+        normalize_endpoint(self.endpoint, "openai")
+        # Emit the start log BEFORE taking the clock: the first logging call
+        # lazily initializes handlers/encoders (~10ms) and would otherwise
+        # shift every release uniformly.
+        logger.info(
+            "Replay on recorded timeline: %d requests over %.3fs span",
+            len(requests), max(valid) - t0,
+        )
+        base = time.monotonic()
+
+        async def _timed(entry: Dict, req: ReplayRequest) -> ReplayResult:
+            at = entry.get("recorded_at")
+            delay = (at - t0) if isinstance(at, (int, float)) else 0.0
+            if delay > 0:
+                await asyncio.sleep(delay)
+            scheduled = base + delay
+            skew = (time.monotonic() - scheduled) * 1000
+            result = await self._send_request(req)
+            result.rate_skew_ms = round(skew, 3)
+            return result
+
+        tasks = [asyncio.create_task(_timed(e, r))
+                 for e, r in zip(entries, requests)]
+        return await asyncio.gather(*tasks)
+
     async def _send_request(self, req: ReplayRequest) -> ReplayResult:
         """Send one request to the endpoint, streaming the response."""
+        if req.max_tokens is None:
+            logger.warning(
+                "Entry %s has neither max_tokens nor max_completion_tokens; "
+                "using default max output tokens = %d (--default-max-tokens).",
+                req.index, self.default_max_tokens,
+            )
         client = await self._get_client()
         from echobench.translators import normalize_endpoint
         url = normalize_endpoint(self.endpoint, "openai")
@@ -391,6 +487,21 @@ class ReplayPlayer:
             await self._client.aclose()
 
 
+def percentile(vals: List[float], q: float) -> Optional[float]:
+    """Linear-interpolated percentile (q in [0,1]); None for empty input."""
+    if not vals:
+        return None
+    s = sorted(vals)
+    n = len(s)
+    if n == 1:
+        return s[0]
+    pos = q * (n - 1)
+    lo = int(pos)
+    hi = min(lo + 1, n - 1)
+    frac = pos - lo
+    return s[lo] * (1 - frac) + s[hi] * frac
+
+
 def summarize_replay(results: List[ReplayResult]) -> Dict:
     """Compute summary statistics from replay results."""
     ok = [r for r in results if r.success]
@@ -402,18 +513,7 @@ def summarize_replay(results: List[ReplayResult]) -> Dict:
     e2e_vals = [r.e2e_ms for r in ok if r.e2e_ms]
     all_itl = [v for r in ok for v in r.itl_values]
 
-    def _pct(vals, q):
-        if not vals:
-            return None
-        s = sorted(vals)
-        n = len(s)
-        if n == 1:
-            return s[0]
-        pos = q * (n - 1)
-        lo = int(pos)
-        hi = min(lo + 1, n - 1)
-        frac = pos - lo
-        return s[lo] * (1 - frac) + s[hi] * frac
+    _pct = percentile
 
     decode_time_s = sum(
         (r.e2e_ms - (r.ttft_ms or 0)) / 1000 for r in ok

@@ -418,11 +418,11 @@ class BenchmarkRunner:
 
         # 2. Resolve prefix_len and build requests.
         prefix_len = self.config.prefix_len
-        if prefix_len == 0 and self.config.hit_rate is not None:
+        if prefix_len is None and self.config.hit_rate is not None:
             prefix_len = int(self.config.input_len * self.config.hit_rate)
-        if prefix_len <= 0:
+        if prefix_len is None:
             raise RuntimeError(
-                "hitrate: specify either --prefix-len or --hit-rate (in (0,1))."
+                "hitrate: specify either --prefix-len or --hit-rate (in [0,1))."
             )
         requests = await asyncio.to_thread(
             build_hitrate_requests,
@@ -462,7 +462,8 @@ class BenchmarkRunner:
         self._bench_start_time = time.monotonic()
 
         # 5. Prefill phase: inject each distinct prefix (output_len=1).
-        if self.config.prefill:
+        #    prefix_len=0 (cold-cache baseline) has no prefix to inject.
+        if self.config.prefill and prefix_len > 0:
             logger.info("Prefill: injecting %d distinct prefixes ...", self.config.prefix_num)
             await self._prefill_prefixes(requests)
 

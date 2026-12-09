@@ -165,7 +165,9 @@ echobench --mode hitrate \
   --reset-cache
 ```
 
-摘要输出**目标 vs 实测**命中率（实测来自 `vllm:prefix_cache_hits_total`/`queries_total` 差值）及按引擎分解。
+摘要输出**目标 vs 实测**命中率（实测来自后端 token 计数器的前后差值——vLLM 的 `prefix_cache_hits_total`/`queries_total`，SGLang 的 `cached_tokens_total`/`prompt_tokens_total`）及按引擎分解。
+
+`--hit-rate 0`（或 `--prefix-len 0`）构造**冷缓存基线**：无共享前缀、跳过预填充阶段，每条请求都唯一。
 
 ### slo — SLO 约束下最大并发
 
@@ -264,6 +266,8 @@ echobench --mode record --upstream-endpoint http://localhost:8000 \
   --proxy-port 9090 --recording session.jsonl
 
 # 把 Claude Code 指向代理，工作一会儿，Ctrl+C。
+# 代理停止时打印 Record Complete 汇总（条数/成功/失败/token 总量/TTFT），
+# 并写出 session.jsonl.summary.json。
 # 终端 2：用 live 历史模式回放到任意端点。
 echobench --mode replay \
   --recording session.jsonl \
@@ -271,6 +275,17 @@ echobench --mode replay \
   --tokenizer /mnt/model/Qwen3-32B \
   --history-mode live
 ```
+
+回放增强：
+
+- **原始时间轴**——每条录制带 `recorded_at`（到达代理的时刻）。
+  `--replay-schedule recorded --history-mode verbatim` 按原始到达偏移逐条
+  释放请求（开环，忽略 `--concurrency`），还原线上发压节奏；摘要给出调度偏差。
+- **引擎侧命中率**——回放时传 `--metrics-endpoint ... --backend sglang|vllm`，
+  会在运行前后快照计数器并打印实测前缀缓存命中率。PD 部署只挂 prefill
+  端点（P/D 都上报 prompt 计数器，多端点是求和的）。
+- **输出长度兜底**——条目既无 `max_tokens` 也无 `max_completion_tokens` 时，
+  退回 `--default-max-tokens`（默认 1024）并逐条告警，不再静默膨胀输出。
 
 ### report & compare
 
@@ -373,7 +388,7 @@ echobench --mode scenario --system-prefix-tokens 28000 \
 | slo | `--slo <指标>.<统计量><分隔符><毫秒>`（可重复；ttft/tpot/e2e × avg/min/max/p25…p99.9；分隔符 = `:`/`=`/`<=`/`<`/`>=`/`>`/`le`/`lt`/`ge`/`gt`），或旧式 `--slo-ttft-ms/--slo-tpot-ms --slo-percentile`；`--slo-error-rate --slo-min-users --slo-max-users --slo-step-*` |
 | agent | `--agent-tasks --agent-task-file --agent-max-steps --agent-max-tokens --agent-shell-timeout --agent-workdir` |
 | record | `--upstream-endpoint --proxy-port --recording --upstream-api` |
-| replay | `--recording --history-mode live\|verbatim` |
+| replay | `--recording --history-mode live\|verbatim --replay-schedule asap\|recorded --default-max-tokens` |
 | trace | `--trace-file --cache-budget-tokens/--cache-budget-gb --eviction-policy --trace-block-size --budget-sweep --trace-users --kv-bytes-per-token --model-context-length` |
 | 共享并发 | `--concurrency`（请求级：hitrate/replay/trace）；`--trace-users`（会话级：trace） |
 | 指标 | `--metrics-endpoint`（可重复 / 逗号分隔；支持 `名称=url` 标签）`--metrics-interval --metrics-samples --reset-cache --backend` |

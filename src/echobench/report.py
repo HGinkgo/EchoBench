@@ -445,7 +445,7 @@ def _md_summary_table(result: Dict) -> str:
     """Per-user summary table (scenario mode) or per-request (hitrate)."""
     mode = result.get("summary", {}).get("mode", "scenario")
     users = result.get("users", [])
-    if not users and mode not in ("hitrate", "slo", "agent", "trace"):
+    if not users and mode not in ("hitrate", "slo", "agent", "trace", "replay", "record"):
         return ""
 
     lines = ["## Summary", ""]
@@ -572,6 +572,44 @@ def _md_summary_table(result: Dict) -> str:
                 if rp.get(key) is not None:
                     unit = "ms" if key.endswith("_ms") else "tok/s" if "tok_s" in key else "ms"
                     lines.append(f"| {label} | {rp[key]:.2f} {unit} |")
+    elif mode in ("replay", "record"):
+        s = result.get("summary", {})
+        lines.append("| Metric | Value |")
+        lines.append("|--------|-------|")
+        lines.append(f"| Requests | {s.get('total_requests', 0)} |")
+        lines.append(f"| Success | {s.get('success_count', 0)} |")
+        lines.append(f"| Errors | {s.get('error_count', 0)} |")
+        lines.append(f"| Total Input Tokens | {s.get('total_input_tokens', 0):,} |")
+        lines.append(f"| Total Output Tokens | {s.get('total_output_tokens', 0):,} |")
+        for key, label in (
+            ("ttft_p50_ms", "TTFT P50"),
+            ("ttft_p95_ms", "TTFT P95"),
+            ("ttft_p99_ms", "TTFT P99"),
+            ("e2e_p50_ms", "E2E P50"),
+            ("decode_tok_s", "Decode tok/s"),
+            ("itl_p50_ms", "ITL P50"),
+            ("itl_p95_ms", "ITL P95"),
+        ):
+            if s.get(key) is not None:
+                unit = "tok/s" if "tok_s" in key else "ms"
+                lines.append(f"| {label} | {s[key]:.2f} {unit} |")
+        if s.get("span_s") is not None:
+            lines.append(f"| Recorded Span | {s['span_s']:.3f} s |")
+        if s.get("rate_skew_avg_ms") is not None:
+            lines.append(f"| Schedule Lag avg/max | {s['rate_skew_avg_ms']:.1f} / "
+                         f"{s.get('rate_skew_max_ms', 0):.1f} ms |")
+        pc = s.get("prefix_cache") or {}
+        if pc:
+            lines.append("")
+            lines.append("### Engine Prefix Cache (measured)")
+            lines.append("")
+            lines.append("| Metric | Value |")
+            lines.append("|--------|-------|")
+            rate = pc.get("prefix_cache_token_hit_rate")
+            lines.append(f"| Hit Rate | {rate*100:.2f}% |" if rate is not None
+                         else "| Hit Rate | N/A |")
+            lines.append(f"| Hit Tokens | {pc.get('prefix_cache_hit_tokens_delta', 0):,.0f} |")
+            lines.append(f"| Query Tokens | {pc.get('prefix_cache_query_tokens_delta', 0):,.0f} |")
     lines.append("")
     return "\n".join(lines)
 
