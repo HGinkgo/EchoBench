@@ -1,0 +1,106 @@
+name: CI
+
+# Continuous integration: lint, cross-platform tests, and a packaging smoke
+# test.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the linter
+        # Pinned: a new ruff release adding rules must not turn CI red on
+        # unrelated commits.
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "ruff>=0.15,<0.16"
+
+      - name: Ruff
+        run: ruff check src/ tests/
+
+  test:
+    name: Tests (${{ matrix.os }} · py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,  python-version: "3.10" }
+          - { os: ubuntu-latest,  python-version: "3.11" }
+          - { os: ubuntu-latest,  python-version: "3.12" }
+          - { os: ubuntu-latest,  python-version: "3.13" }
+          - { os: windows-latest, python-version: "3.12" }
+          - { os: macos-latest,   python-version: "3.12" }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install (editable, with dev extras)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+
+      - name: Run the test suite
+        # EchoBench's HTTP clients disable trust_env, but the environment is
+        # cleared anyway so no corporate/system proxy can hijack localhost.
+        # (env keys are case-insensitive in Actions: define NO_PROXY once.)
+        env:
+          NO_PROXY: "*"
+        run: python -m pytest -q
+
+  package:
+    name: Package (sdist + wheel)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+
+      - name: Validate the metadata (twine check)
+        run: python -m twine check dist/*
+
+      - name: Install the wheel in a clean venv and smoke-test the entry points
+        run: |
+          python -m venv /tmp/wheeltest
+          /tmp/wheeltest/bin/python -m pip install --upgrade pip
+          /tmp/wheeltest/bin/python -m pip install dist/*.whl
+          /tmp/wheeltest/bin/echobench --help > /dev/null
+          /tmp/wheeltest/bin/echobench-mock-server --help > /dev/null
+          /tmp/wheeltest/bin/python -c "import echobench, sys; print('installed', echobench.__version__, sys.version)"
+
+      - name: Upload the built distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14

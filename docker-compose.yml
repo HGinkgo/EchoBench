@@ -1,0 +1,15 @@
+version: "3.8"
+
+services:
+  echobench:
+    build: .
+    container_name: echobench
+    volumes:
+      - ./results:/app/results
+      - ./recordings:/app/recordings
+    # Override with your endpoint
+    environment:
+      - ECHOBENCH_ENDPOINT=http://host.docker.internal:8000/v1
+      - ECHOBENCH_MODEL=Qwen/Qwen2.5-72B
+    # Example: quick benchmark
+    command: ["--mode", "scenario", "--context-profile", "medium", "--num-users", "4", "--max-turns", "10"]

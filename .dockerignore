@@ -1,0 +1,47 @@
+# ── Build & cache artifacts ───────────────────────────────────────────────────
+.git
+.gitignore
+.github
+.gitattributes
+
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+dist_test/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+env/
+
+# ── Benchmark outputs (large, regenerated on every run) ───────────────────────
+results*.json
+results*.md
+results_e2e/
+echobench_history.jsonl
+comparison.md
+ops_e2e/
+*.log
+
+# ── Secrets / local environment (never send these to a builder) ───────────────
+.env
+.env.*
+*.env
+*.pem
+*.key
+
+# ── Local-only caches / editor & tool markers ─────────────────────────────────
+models/
+*.mdl
+.zcode/
+.idea/
+.vscode/
+*.swp
+
+# ── Docs assets not needed at runtime (keep the build context small) ──────────
+docs/*.png
+docs/*.jpg
+docs/*.jpeg

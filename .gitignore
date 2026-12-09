@@ -1,0 +1,84 @@
+# Byte-compiled / optimized
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+*.egg
+.eggs/
+
+# Installer logs
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Unit test / coverage
+htmlcov/
+.tox/
+.nox/
+.coverage
+.coverage.*
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+.pytest_cache/
+
+# Translations
+*.mo
+*.pot
+
+# Environments
+.env
+.venv
+env/
+venv/
+ENV/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Project
+results*.json
+uv.lock
+
+# Claude Code / development helpers
+CLAUDE.md
+.claude/
+
+# Superpowers skill docs
+docs/superpowers/
+
+# Large images (use compressed jpg in docs instead)
+docs/*.png
+# Temporary probe pages written by scripts/check_layout.py
+docs/__probe_*
+# Local model caches / tool markers
+models/
+*.mdl
+
+# Benchmark output artifacts (results JSON/MD, history, comparisons)
+results_*.json
+results_*.md
+comparison.md
+echobench_history.jsonl
+record_server.log
+.zcode/
+
+# Local E2E harness scripts/logs (server bring-up, record client, probes)
+ops_e2e/
+
+# MkDocs build output
+site/
+.cache/
