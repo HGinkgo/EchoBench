@@ -50,13 +50,15 @@ EchoBench 基于 [ClawPerf](https://github.com/ucm-system/ClawPerf)（Apache-2.0
 ```bash
 git clone https://github.com/HGinkgo/EchoBench.git
 cd EchoBench
-pip install -e .                          # 核心（scenario / hitrate / trace）
+pip install -e .                          # 核心：record / replay（轻量，不含 torch）
+pip install -e ".[bench]"                 # + 发压模式（scenario / hitrate / trace）：evalscope[perf]、prettytable、tqdm
 pip install -e ".[record]"                # + 录制代理（fastapi/uvicorn）
 pip install -e ".[mock-server]"           # + 模拟 LLM 服务
-pip install -e ".[dev]"                   # + 开发工具
+pip install -e ".[dev]"                   # + 开发工具（含 bench 发压栈）
 ```
 
 说明：
+- **发压栈可选**：重量级依赖 `evalscope[perf]`（会引入 torch / transformers / modelscope）放在 `bench` extra 中。纯 record/replay 安装只需 `aiohttp` / `httpx` / `pyyaml`。未装 `bench` 时运行 `--mode scenario` / `hitrate` 会给出清晰的 `pip install echobench[bench]` 提示并退出，而非裸 traceback。
 - **Windows**：开箱即用 —— EchoBench 强制 UTF-8 控制台 I/O，帮助文本与报告（✓/✅/█）在 GBK 代码页下不会崩溃，JSONL 读取接受 UTF-8 BOM 文件。
 - **无 GPU / CI**：`echobench-mock-server` 提供完整的假端点（trie 前缀缓存 + `/metrics`）——除 `trace` 回放外的所有模式都能对着它跑；命中率目标经过端到端验证。
 

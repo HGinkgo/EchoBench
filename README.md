@@ -54,13 +54,15 @@ From source (not published to PyPI):
 ```bash
 git clone https://github.com/HGinkgo/EchoBench.git
 cd EchoBench
-pip install -e .                          # core (scenario / hitrate / trace)
+pip install -e .                          # core: record / replay (lightweight, no torch)
+pip install -e ".[bench]"                 # + benchmark modes (scenario / hitrate / trace): evalscope[perf], prettytable, tqdm
 pip install -e ".[record]"                # + recording proxy (fastapi/uvicorn)
 pip install -e ".[mock-server]"           # + mock LLM server
-pip install -e ".[dev]"                   # + development tools
+pip install -e ".[dev]"                   # + development tools (includes the bench stack)
 ```
 
 Notes:
+- **Optional benchmark stack**: the heavy `evalscope[perf]` dependency (pulls torch / transformers / modelscope) lives in the `bench` extra. A pure record/replay install needs only `aiohttp` / `httpx` / `pyyaml`. Running `--mode scenario` / `hitrate` without `bench` exits with a clear `pip install echobench[bench]` hint instead of a traceback.
 - **Windows**: works out of the box — EchoBench forces UTF-8 console I/O so help text and reports (✓/✅/█) never crash on GBK code pages, and JSONL readers accept UTF-8 BOM files.
 - **No GPU / CI**: `echobench-mock-server` provides a full fake endpoint (trie prefix cache + `/metrics`) — every mode except `trace`-replay runs against it; hit-rate targets are verified end-to-end.
 

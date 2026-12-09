@@ -92,10 +92,15 @@ jobs:
         run: |
           python -m venv /tmp/wheeltest
           /tmp/wheeltest/bin/python -m pip install --upgrade pip
-          /tmp/wheeltest/bin/python -m pip install dist/*.whl
+          whl="$(ls dist/*.whl)"
+          # Core wheel alone (no extras) must support the record/replay CLI.
+          /tmp/wheeltest/bin/python -m pip install "${whl}"
           /tmp/wheeltest/bin/echobench --help > /dev/null
-          /tmp/wheeltest/bin/echobench-mock-server --help > /dev/null
           /tmp/wheeltest/bin/python -c "import echobench, sys; print('installed', echobench.__version__, sys.version)"
+          # The mock-server entry point needs its extra (fastapi/uvicorn); the
+          # lightweight core no longer pulls them transitively via evalscope[perf].
+          /tmp/wheeltest/bin/python -m pip install "echobench[mock-server] @ file://${whl}"
+          /tmp/wheeltest/bin/echobench-mock-server --help > /dev/null
 
       - name: Upload the built distributions
         uses: actions/upload-artifact@v4

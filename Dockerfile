@@ -53,7 +53,7 @@ RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends build-essential git ca-certificates; \
     whl="$(ls /tmp/*.whl)"; \
-    python -m pip install --no-cache-dir "echobench[record,replay,mock-server] @ file://${whl}"; \
+    python -m pip install --no-cache-dir "echobench[bench,record,replay,mock-server] @ file://${whl}"; \
     rm -f /tmp/*.whl; \
     apt-get purge -y --auto-remove build-essential; \
     rm -rf /var/lib/apt/lists/*

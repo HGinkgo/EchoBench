@@ -24,20 +24,24 @@ classifiers = [
     "Topic :: Software Development :: Testing",
     "Topic :: System :: Benchmark",
 ]
+# Core = record / replay only. The heavy benchmark stack (evalscope[perf] pulls
+# torch / transformers / modelscope) lives in the optional `bench` extra so a
+# pure record/replay install stays lightweight.
 dependencies = [
-    "evalscope[perf]>=1.5.0",
     "aiohttp>=3.8",
-    "prettytable>=3.10",
-    "tqdm>=4.60",
-    "pyyaml>=6.0",
     "httpx>=0.25",
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]
+# Benchmark modes (scenario / hitrate / trace replay) need the EvalScope perf
+# stack plus the table / progress-bar output helpers used by the runner.
+bench = ["evalscope[perf]>=1.5.0", "prettytable>=3.10", "tqdm>=4.60"]
 mock-server = ["fastapi>=0.100", "uvicorn>=0.20"]
 record = ["fastapi>=0.100", "uvicorn>=0.20", "httpx>=0.25"]
 replay = ["httpx>=0.25"]
-dev = ["pytest>=7", "pytest-asyncio>=0.21", "ruff>=0.15,<0.16", "pyyaml>=6.0", "fastapi>=0.100", "uvicorn>=0.20", "httpx>=0.25", "pillow>=10"]
+# dev includes the bench stack so the full test suite (scenario / hitrate) runs.
+dev = ["pytest>=7", "pytest-asyncio>=0.21", "ruff>=0.15,<0.16", "pyyaml>=6.0", "fastapi>=0.100", "uvicorn>=0.20", "httpx>=0.25", "pillow>=10", "evalscope[perf]>=1.5.0", "prettytable>=3.10", "tqdm>=4.60"]
 
 [project.urls]
 Homepage = "https://github.com/HGinkgo/EchoBench"

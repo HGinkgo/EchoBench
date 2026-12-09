@@ -427,6 +427,25 @@ EXIT_CONFIG_ERROR = 1
 EXIT_ALL_FAILED = 2
 EXIT_INTERRUPTED = 3
 
+
+def _fail_missing_bench_deps(exc: ImportError) -> None:
+    """Friendly error when a benchmark mode is run without the `bench` extra.
+
+    scenario / hitrate (and trace real-replay) need evalscope[perf] plus the
+    runner's prettytable / tqdm output helpers. record / replay never reach
+    here. Exit 1 with an actionable install hint instead of a bare traceback.
+    """
+    missing = getattr(exc, "name", None) or str(exc)
+    print(
+        "[EchoBench] scenario / hitrate / trace modes need the benchmark extras.\n"
+        "  Install them with:  pip install echobench[bench]\n"
+        "  (record / replay work without it.)\n"
+        f"  Missing dependency: {missing}",
+        file=sys.stderr,
+    )
+    sys.exit(EXIT_CONFIG_ERROR)
+
+
 _SUBCOMMANDS = {
     "report": build_report_parser,
     "compare": build_compare_parser,
@@ -822,7 +841,10 @@ def main():
     # Standard benchmark modes (scenario / hitrate).
     import asyncio
 
-    from echobench.runner import BenchmarkRunner
+    try:
+        from echobench.runner import BenchmarkRunner
+    except ImportError as e:
+        _fail_missing_bench_deps(e)
 
     # ── Suite mode: expand --suite into sequential (users × profile) scenarios ──
     if config.suite:
@@ -876,6 +898,8 @@ def main():
                 except Exception:
                     pass
                 sys.exit(EXIT_INTERRUPTED)
+            except ImportError as e:
+                _fail_missing_bench_deps(e)
             except RuntimeError as e:
                 print(f"\n[EchoBench] {e}", file=sys.stderr)
                 sys.exit(EXIT_CONFIG_ERROR)
@@ -894,6 +918,8 @@ def main():
         except Exception as e:
             print(f"[EchoBench] Failed to save partial results: {e}", file=sys.stderr)
         sys.exit(EXIT_INTERRUPTED)
+    except ImportError as e:
+        _fail_missing_bench_deps(e)
     except RuntimeError as e:
         print(f"\n[EchoBench] {e}", file=sys.stderr)
         sys.exit(EXIT_CONFIG_ERROR)
