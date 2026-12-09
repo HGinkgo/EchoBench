@@ -4,7 +4,7 @@
 
 面向 LLM 推理服务（vLLM / SGLang / MindIE / vllm-ascend）的性能基准测试工具，聚焦**真实 Agent 工作负载**：多轮对话、长上下文、前缀缓存密集流量。
 
-📖 [English](README.md) · 完整参数参考（每种模式、每个上下文档位、全部 73 个参数）：`echobench --help`
+📖 [English](README.md) · 完整参数参考（每种模式、每个上下文档位、全部 60 个参数）：`echobench --help`
 
 基于 [EvalScope](https://github.com/modelscope/evalscope) 的 perf 基础设施，EchoBench 衡量推理栈在真实编码 Agent 冲击下的表现：上下文增长、轮次间共享前缀、工具调用、并发会话。
 
@@ -12,14 +12,12 @@ EchoBench 基于 [ClawPerf](https://github.com/ucm-system/ClawPerf)（Apache-2.0
 
 ## 特性
 
-**7 种基准模式，统一 CLI：**
+**5 种基准模式，统一 CLI：**
 
 | 模式 | 作用 |
 |------|------|
 | `scenario`（默认） | 多轮长上下文负载：N 个用户各自维护独立增长的对话（系统前缀 + 用户前缀 + 历史 + 当前输入），带追加式压缩。核心 Agent 负载模拟器。 |
 | `hitrate` | 受控前缀缓存命中率测试：构造 `[共享前缀][边界][唯一后缀]` 提示，预填充后对比**目标 vs 实测**命中率（取自服务端 Prometheus 计数器）。 |
-| `slo` | SLO 驱动的容量扫描：几何爬坡 + 二分精化，找出满足目标约束的**最大并发用户数** —— `ttft`/`tpot`/`e2e` × `avg`/`P50`/`P90`/`P99`/`max` 任意组合。 |
-| `agent` | 真实编码 Agent：模型通过 OpenAI 工具调用真实读写文件、执行 shell，跨多轮增长上下文。 |
 | `trace` | KV-cache 命中率分析 + 真实回放：本地模拟块级前缀缓存（LRU/FIFO 驱逐、预算扫描）；trace 含 messages 时对端点发真实请求。 |
 | `record` | 录制代理：坐在真实 Agent（Claude Code 等）与 LLM 端点之间，把每个请求/响应往返录成 JSONL。 |
 | `replay` | 回放录制的 JSONL 到任意端点，支持 live-history 模式（把真实响应回填历史，保证跨模型 KV-cache 前缀对齐）。 |
@@ -42,52 +40,8 @@ EchoBench 基于 [ClawPerf](https://github.com/ucm-system/ClawPerf)（Apache-2.0
 |------|------|
 | `scenario` | 负载下不断增长的会话 |
 | `hitrate` | 前缀缓存到底有没有生效 |
-| `slo` | 时延预算下的容量 |
-| `agent` | 真实工具调用工作负载 |
 | `trace` | 用你自己的流量当负载 |
 | `record` & `replay` | 录一次，随处回放 |
-
-昇腾 **910B3** 上的真实 SLO 扫描（Qwen3-0.6B，32K 窗口）—— `echobench report <run>.json --print` 的示例输出：
-
-```
-Report saved to: D:\Project\EchoBench\results_e2e\slo.md
-# EchoBench Benchmark Report
-| Field | Value |
-| Model | `qwen3` |
-| Endpoint | `http://110.138.0.3:9155/v1` |
-| Backend | vllm |
-| Mode | `slo` |
-| SLO | ttft.p99<=1500ms, tpot.avg<=30ms, e2e.max<=20000ms |
-| Max Users | 5 |
-| Setup Time | 34.69s |
-| Bench Time | 394.06s |
-## Verdict: ✅ GOOD
-- **Max sustained users:** 5
-## Key Findings
-- Max sustained users meeting SLO: 5
-- SLO criteria: ttft.p99<=1500ms, tpot.avg<=30ms, e2e.max<=20000ms
-## Summary
-| Users | ttft.p99 | tpot.avg | e2e.max | Error | SLO |
-| 1 | 228ms | 9ms | 8888ms | 0.0% | ✅ |
-| 2 | 259ms | 9ms | 9090ms | 0.0% | ✅ |
-| 4 | 624ms | 15ms | 15.5s | 0.0% | ✅ |
-| 5 | 768ms | 15ms | 16.0s | 0.0% | ✅ |
-| 6 | 945ms | 21ms | 22.4s | 0.0% | ❌ |
-| 8 | 822ms | 25ms | 26.6s | 0.0% | ❌ |
-## Methodology
-<details>
-<summary>Click to expand</summary>
-- **TTFT** (Time to First Token): wall time from request send to first content chunk on the wire.
-- **TPOT** (Time Per Output Token): decode time / output tokens, excluding prefill.
-- **ITL** (Inter-Token Latency): gap between consecutive output chunks.
-- **Prefix cache hit rate**: token-level, read from the backend's Prometheus counters (start/end delta). Not
-  request-level.
-- **Verdict thresholds**: TTFT GOOD ≤3s / OK ≤10s; throughput GOOD ≥30 tok/s / OK ≥15 tok/s.
-- **Compaction**: when context exceeds ``max_context_tokens``, history is cleared and the user prefix is incremented.
-- **Decode throughput** isolates generation speed from prefill (excludes TTFT).
-- **Wall-clock per-user throughput** uses real start/end timestamps, not summed per-request latencies.
-</details>
-```
 
 ## 安装
 
@@ -96,8 +50,7 @@ Report saved to: D:\Project\EchoBench\results_e2e\slo.md
 ```bash
 git clone https://github.com/HGinkgo/EchoBench.git
 cd EchoBench
-pip install -e .                          # 核心（scenario / hitrate / slo / trace）
-pip install -e ".[agent]"                 # + 真实 Agent 模式（openai SDK）
+pip install -e .                          # 核心（scenario / hitrate / trace）
 pip install -e ".[record]"                # + 录制代理（fastapi/uvicorn）
 pip install -e ".[mock-server]"           # + 模拟 LLM 服务
 pip install -e ".[dev]"                   # + 开发工具
@@ -105,7 +58,7 @@ pip install -e ".[dev]"                   # + 开发工具
 
 说明：
 - **Windows**：开箱即用 —— EchoBench 强制 UTF-8 控制台 I/O，帮助文本与报告（✓/✅/█）在 GBK 代码页下不会崩溃，JSONL 读取接受 UTF-8 BOM 文件。
-- **无 GPU / CI**：`echobench-mock-server` 提供完整的假端点（trie 前缀缓存 + `/metrics`）——除 `agent`/`trace` 回放外的所有模式都能对着它跑；命中率目标经过端到端验证。
+- **无 GPU / CI**：`echobench-mock-server` 提供完整的假端点（trie 前缀缓存 + `/metrics`）——除 `trace` 回放外的所有模式都能对着它跑；命中率目标经过端到端验证。
 
 ### 容器镜像
 
@@ -168,76 +121,6 @@ echobench --mode hitrate \
 摘要输出**目标 vs 实测**命中率（实测来自后端 token 计数器的前后差值——vLLM 的 `prefix_cache_hits_total`/`queries_total`，SGLang 的 `cached_tokens_total`/`prompt_tokens_total`）及按引擎分解。
 
 `--hit-rate 0`（或 `--prefix-len 0`）构造**冷缓存基线**：无共享前缀、跳过预填充阶段，每条请求都唯一。
-
-### slo — SLO 约束下最大并发
-
-约束可自由组合：任意时延指标（`ttft` / `tpot` / `e2e`）× 任意统计量（`avg`、`min`、`max`、`p25`、`p50`、`p75`、`p90`、`p95`、`p99`、`p99.9` …）× 任意比较符（`<=`、`<`、`>=`、`>`），单位毫秒。`--slo` 可重复指定，多个约束之间为**与**关系。
-
-> **Shell 陷阱（务必先看）。** `<` 和 `>` 在 bash/zsh 里是重定向符号，所以**不加引号**的 `--slo ttft.p99<=500` 会被 shell 吃掉运算符，并试图读取名为 `=500` 的文件，报错 `bash: =500: No such file or directory` —— EchoBench 根本没被启动。要么给整个参数加引号，要么使用**完全不需要引号**的分隔符写法：
-
-```bash
-# 免引号写法：':' 或 '=' 都表示 '<='
-echobench --mode slo \
-  --endpoint http://localhost:8000/v1 --model Qwen3-32B \
-  --tokenizer /mnt/model/Qwen3-32B \
-  --slo ttft.p99:500 --slo tpot.avg:30 --slo e2e.max:30000 \
-  --slo-min-users 1 --slo-max-users 200 \
-  --slo-step-strategy geometric \
-  --output results_slo.json
-
-# 等价写法 —— 加引号的符号形式（或一整串逗号分隔的约束）
-echobench --mode slo ... \
-  --slo 'ttft.p99<=500' --slo 'tpot.avg<=30' --slo 'e2e.max<=30000'
-echobench --mode slo ... --slo 'ttft.p99<=500,tpot.avg<=30,e2e.max<=30000'
-```
-
-| 写法 | 含义 | 说明 |
-|------|------|------|
-| `ttft.p99:500` / `ttft.p99=500` | `ttft.p99 <= 500` | 免引号 |
-| `ttft.p99<=500` | `ttft.p99 <= 500` | 在 shell 中需加引号 |
-| `ttft.p99:le:500` / `ttft.p99 le 500` | `ttft.p99 <= 500` | 单词运算符：`le lt ge gt` |
-| `ttft.p99:ge:500` | `ttft.p99 >= 500` | 唯一免引号的 `>=` 写法 |
-| `ttft.p99<=500ms` | 同上，单位可省略 | |
-
-万一还是被 shell 吃掉，EchoBench 会识别出只剩指标名的参数并直接说明原因，而不是抛出无关的报错：
-
-```
-[EchoBench] configuration error: invalid SLO constraint 'ttft.p99': no operator or threshold
-found after the metric. If you wrote --slo ttft.p99<=1500 without quotes, your shell consumed
-'<' as a redirection ... quote it (--slo 'ttft.p99<=1500') or use --slo ttft.p99:1500.
-```
-
-旧写法依然支持（内部自动转换为 `ttft.p99<=X` 形式）：
-
-```bash
-echobench --mode slo ... --slo-ttft-ms 500 --slo-tpot-ms 30 --slo-percentile 0.99
-```
-
-输出：容量曲线（每个约束一列：用户数 × 各约束值 × SLO 判定）与最大可支撑用户数。真实 vLLM-Ascend 端点上的示例：
-
-```
-| Users | ttft.p99 | tpot.avg |   e2e.max | Error | SLO |
-|     1 |  228.2ms |    8.6ms |  8887.7ms |  0.0% |  ✓  |
-|     4 |  624.2ms |   14.7ms | 15471.1ms |  0.0% |  ✓  |
-|     6 |  945.1ms |   20.9ms | 22360.6ms |  0.0% |  ✗  |
-SLO: ttft.p99<=1500ms, tpot.avg<=30ms, e2e.max<=20000ms
-Max sustained users: 5
-```
-
-### agent — 真实编码 Agent
-
-要求后端支持工具调用（如 `vllm serve ... --enable-auto-tool-choice --tool-call-parser qwen3_xml`）。
-
-```bash
-echobench --mode agent \
-  --endpoint http://localhost:8000/v1 --model Qwen3-32B \
-  --tokenizer /mnt/model/Qwen3-32B \
-  --agent-tasks 10 \
-  --agent-max-steps 12 --agent-max-tokens 512 \
-  --metrics-endpoint http://localhost:8000/metrics --backend vllm
-```
-
-自定义任务用 `--agent-task-file`（每行一个 `{"prompt", "workspace": {"path":"content"}, "max_steps"}`）。
 
 ### trace — KV-cache 分析 + 真实回放
 
@@ -375,7 +258,7 @@ echobench --mode scenario --system-prefix-tokens 28000 \
 
 `--model-context-length` 会跳过基础上下文放不进模型窗口的档位（并把 trace 回放的 `max_tokens` 裁剪到剩余窗口）。
 
-📖 完整参数参考 —— 每种模式、每个档位、全部 73 个参数：`echobench --help`。
+📖 完整参数参考 —— 每种模式、每个档位、全部 60 个参数：`echobench --help`。
 
 ### 各模式关键参数
 
@@ -385,8 +268,6 @@ echobench --mode scenario --system-prefix-tokens 28000 \
 | 可靠性 | `--no-preflight`（跳过预检探针）、`--preflight-retries N`（默认 3） |
 | scenario | `--num-users --user-arrival --context-profile` 或原生 `--system-prefix-tokens/--user-prefix-tokens/--input-tokens-per-turn`，`--max-turns --max-context-tokens --compaction-prefix-increment --suite --max-consecutive-failures` |
 | hitrate | `--num-requests --input-len --output-len --hit-rate` 或 `--prefix-len`，`--prefix-num --prefill/--no-prefill --seed` |
-| slo | `--slo <指标>.<统计量><分隔符><毫秒>`（可重复；ttft/tpot/e2e × avg/min/max/p25…p99.9；分隔符 = `:`/`=`/`<=`/`<`/`>=`/`>`/`le`/`lt`/`ge`/`gt`），或旧式 `--slo-ttft-ms/--slo-tpot-ms --slo-percentile`；`--slo-error-rate --slo-min-users --slo-max-users --slo-step-*` |
-| agent | `--agent-tasks --agent-task-file --agent-max-steps --agent-max-tokens --agent-shell-timeout --agent-workdir` |
 | record | `--upstream-endpoint --proxy-port --recording --upstream-api` |
 | replay | `--recording --history-mode live\|verbatim --replay-schedule asap\|recorded --default-max-tokens` |
 | trace | `--trace-file --cache-budget-tokens/--cache-budget-gb --eviction-policy --trace-block-size --budget-sweep --trace-users --kv-bytes-per-token --model-context-length` |
@@ -414,7 +295,7 @@ echobench --mode hitrate --endpoint http://localhost:8000/v1 --model Qwen3-32B \
   --request-rate 2
 ```
 
-设置 `--request-rate` 后 `--concurrency` 会被忽略（真开环），摘要会给出目标 vs 实测速率与发送偏差，例如 `Release Skew avg/max 1.2 / 8.4 ms`。适用于 `hitrate`、`replay` 与 `trace` 真实回放；`scenario`/`slo`/`agent` 保持闭环多轮语义（那正是 Agent 负载模型 —— Agent 在上一个请求返回后立刻发下一个）。
+设置 `--request-rate` 后 `--concurrency` 会被忽略（真开环），摘要会给出目标 vs 实测速率与发送偏差，例如 `Release Skew avg/max 1.2 / 8.4 ms`。适用于 `hitrate`、`replay` 与 `trace` 真实回放；`scenario` 保持闭环多轮语义（Agent 在上一个请求返回后立刻发下一个）。
 
 ### 多实例 / PD 分离服务的指标采集
 
@@ -435,16 +316,9 @@ echobench --mode scenario \
 |            TOTAL  |       81,714 |     54,272 |   66.42% |
 ```
 
-`--metrics-endpoint` 可重复指定，也接受逗号分隔列表和 `标签=url`（默认标签为 host:port）。`--reset-cache`（含 SLO 每步重置）会对每个实例的 reset 端口逐一重置。PD 部署中前缀缓存命中通常发生在 prefill 实例——这张表能直接看出复用发生在哪里。
+`--metrics-endpoint` 可重复指定，也接受逗号分隔列表和 `标签=url`（默认标签为 host:port）。`--reset-cache` 会对每个实例的 reset 端口逐一重置。PD 部署中前缀缓存命中通常发生在 prefill 实例——这张表能直接看出复用发生在哪里。
 
 ## 常见问题排查
-
-### `--slo` 与其他参数
-
-| 现象 | 原因 | 解决 |
-|------|------|------|
-| `bash: =10000: No such file or directory` | `--slo ttft.p99<=10000` 未加引号，bash 把 `<` 当成重定向 | 改用 `--slo ttft.p99:10000`（免引号）或 `--slo 'ttft.p99<=10000'` |
-| `invalid SLO constraint 'ttft.p99': no operator or threshold found` | 运算符已被 shell 吃掉，EchoBench 只收到了指标名 | 同上 |
 
 ### Tokenizer
 
@@ -511,7 +385,7 @@ tail -n1 echobench_history.jsonl | jq '.summary.prefix_cache_token_hit_rate'
 | `cli.py` | argparse 入口；模式分发；子命令（report/compare/trace-convert）；退出码 |
 | `config.py` | `BenchmarkConfig`；分层配置（CLI > env > YAML）；校验 |
 | `context_profiles.py` | 命名上下文档位与套件 |
-| `runner.py` | `BenchmarkRunner`：scenario/hitrate/slo/agent 编排、结果落盘 |
+| `runner.py` | `BenchmarkRunner`：scenario/hitrate 编排、结果落盘 |
 | `context.py` | `UserContext`：上下文组装 + 带死循环防护的压缩 |
 | `scheduler.py` | burst/steady/Poisson 用户到达生成器 |
 | `player.py` | `ReplayPlayer`：流式回放引擎（live/verbatim、会话级并发） |
@@ -519,8 +393,6 @@ tail -n1 echobench_history.jsonl | jq '.summary.prefix_cache_token_hit_rate'
 | `trace_converter.py` | 外部 trace 转换（Claude Code / ShareGPT / OpenAI） |
 | `recorder.py` | 录制代理（FastAPI，Anthropic↔OpenAI 在线翻译） |
 | `translators.py` | Anthropic↔OpenAI 消息/工具/SSE 翻译、端点归一化 |
-| `agent.py` | 真实编码 Agent 循环（工具调用 + 推理 token 检测） |
-| `agent_tasks.py` | 预置 Agent 任务库与工作区物化 |
 | `system_metrics.py` | Prometheus 轮询、前缀缓存差值计算（HBM+外部、按引擎） |
 | `mock_server.py` | 独立模拟 LLM 服务（trie 前缀缓存、`/metrics`） |
 | `report.py` | Markdown 报告、结论、对比 |

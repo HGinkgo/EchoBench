@@ -35,11 +35,9 @@ def build_parser() -> argparse.ArgumentParser:
     # ── Mode ──
     g = parser.add_argument_group("Mode")
     g.add_argument("--mode", type=str, default="scenario",
-                   choices=["scenario", "hitrate", "slo", "agent", "record", "replay", "trace"],
+                   choices=["scenario", "hitrate", "record", "replay", "trace"],
                    help="'scenario' (default): multi-turn long-context workload. "
                         "'hitrate': controlled prefix-cache hit-rate test. "
-                        "'slo': sweep concurrency to find max users meeting TTFT/TPOT SLO. "
-                        "'agent': real agent-at-work perf (model runs coding tasks via tool calls). "
                         "'record': recording proxy — capture a real agent session as JSONL. "
                         "'replay': replay a recorded session against an endpoint. "
                         "'trace': simulate KV-cache hit rate from a trace file (kvcache.ai format).")
@@ -81,66 +79,6 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Skip the prefill phase, measuring cold-cache behaviour.")
     g.add_argument("--seed", type=int, default=0,
                    help="Reproducibility seed for prompt construction.")
-
-    # ── SLO mode configuration ──
-    g = parser.add_argument_group("SLO Mode (only with --mode slo)")
-    g.add_argument("--slo", action="append", dest="slo_constraints", default=None,
-                   metavar="SPEC",
-                   help="Flexible SLO constraint, repeatable: '<metric>.<agg><op><ms>', "
-                        "e.g. ttft.p99<=1500, tpot.avg<=30, e2e.max<=30000. "
-                        "Metrics: ttft|tpot|e2e; aggregates: avg|min|max|p25|p50|p75|p90|"
-                        "p95|p99(…); operators: <=|<|>=|>. All constraints AND together. "
-                        "SHELL SAFETY: '<' and '>' are redirection operators, so quote the "
-                        "spec (--slo 'ttft.p99<=1500') or use the shell-safe separator form "
-                        "--slo ttft.p99:1500 (':' or '=' means '<=', and "
-                        "--slo ttft.p99:ge:1500 means '>='). Several constraints may be "
-                        "comma-separated inside one quoted value: "
-                        "--slo 'ttft.p99<=1500,tpot.avg<=30'. "
-                        "When given, replaces the legacy --slo-ttft-ms/--slo-tpot-ms.")
-    g.add_argument("--slo-ttft-ms", type=float, default=None,
-                   help="Legacy: TTFT threshold at --slo-percentile (prefer --slo ttft.p99<=X).")
-    g.add_argument("--slo-tpot-ms", type=float, default=None,
-                   help="Legacy: TPOT threshold at --slo-percentile (prefer --slo tpot.p99<=X).")
-    g.add_argument("--slo-percentile", type=float, default=0.99,
-                   help="Percentile for the legacy --slo-ttft-ms/--slo-tpot-ms thresholds "
-                        "(ignored when --slo constraints are given).")
-    g.add_argument("--slo-error-rate", type=float, default=None, metavar="FRACTION",
-                   help="Extra pass condition: the step's error rate must stay at or below "
-                        "this fraction (0..1), e.g. 0.01 = 1%%.")
-    g.add_argument("--slo-min-users", type=int, default=1,
-                   help="Lowest concurrency level the sweep starts from.")
-    g.add_argument("--slo-max-users", type=int, default=100,
-                   help="Highest concurrency level the sweep may reach.")
-    g.add_argument("--slo-step-strategy", type=str, default="geometric", choices=["geometric", "linear"],
-                   help="How the sweep picks the next level: 'geometric' doubles (1→2→4→8, "
-                        "fast for large ranges), 'linear' increments by one level.")
-    g.add_argument("--slo-step-turns", type=int, default=5,
-                   help="Measured turns per user at each concurrency level.")
-    g.add_argument("--slo-step-warmup-turns", type=int, default=1,
-                   help="Unmeasured warm-up turns per user before each measured step.")
-    g.add_argument("--slo-step-timeout-s", type=int, default=300,
-                   help="Wall-clock budget for one step; a step that overruns is "
-                        "reported as TIMEOUT and fails the SLO.")
-    g.add_argument("--slo-step-reset-cache", action="store_true", default=True,
-                   help="Evict the server's prefix cache before each step so every "
-                        "level starts cold.")
-    g.add_argument("--no-slo-step-reset-cache", action="store_false", dest="slo_step_reset_cache",
-                   help="Keep the cache warm across steps, measuring steady-state reuse.")
-
-    # ── Agent mode configuration ──
-    g = parser.add_argument_group("Agent Mode (only with --mode agent)")
-    g.add_argument("--agent-tasks", type=int, default=4,
-                   help="Number of coding tasks to run concurrently.")
-    g.add_argument("--agent-task-file", type=str, default=None,
-                   help="JSON/YAML file with custom tasks (default: the built-in presets).")
-    g.add_argument("--agent-max-steps", type=int, default=12,
-                   help="Max tool-calling steps per task before it is cut off.")
-    g.add_argument("--agent-max-tokens", type=int, default=512,
-                   help="Max generated tokens per model call inside a task.")
-    g.add_argument("--agent-shell-timeout", type=int, default=30,
-                   help="Seconds a single shell command the agent runs may take.")
-    g.add_argument("--agent-workdir", type=str, default=None,
-                   help="Base dir for per-task workspaces (default: a temp dir).")
 
     # ── Record mode configuration ──
     g = parser.add_argument_group("Record Mode (only with --mode record)")
@@ -238,7 +176,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Open-loop request issue rate in req/s (Poisson inter-arrival, "
                         "benchmark_serving semantics). 0 (default) = closed-loop: pacing "
                         "driven by --concurrency (hitrate/replay/trace) or back-to-back "
-                        "turns (scenario/slo/agent). When > 0, --concurrency is ignored "
+                        "turns (scenario). When > 0, --concurrency is ignored "
                         "for hitrate/replay/trace — requests are released on schedule "
                         "regardless of completions. Note: --user-arrival schedules when "
                         "users (sessions) JOIN; --request-rate paces individual requests.")
@@ -321,7 +259,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _explicit_dests(parser: argparse.ArgumentParser, tokens: list[str]) -> set:
     """Return the set of ``dest`` names the user actually spelled out.
 
-    Works for long flags (``--verbose``, ``--slo=x``), short flags (``-v``) and
+    Works for long flags (``--verbose``, ``--num-users=4``), short flags (``-v``) and
     bundled short flags (``-vv``). Deriving this from the token list — rather
     than from a hard-coded option string per dest — is what makes boolean
     flags such as ``--no-preflight``, ``--reset-cache`` and ``-v`` work when
@@ -533,7 +471,7 @@ def main():
         config = parse_args()
     except ValueError as e:
         # Layered-config construction errors (bad --user-arrival spec, malformed
-        # --slo constraint, invalid YAML value, ...) — a clean message + exit 1
+        # --hit-rate value, invalid YAML value, ...) — a clean message + exit 1
         # beats a traceback for CI users.
         print(f"[EchoBench] configuration error: {e}", file=sys.stderr)
         sys.exit(EXIT_CONFIG_ERROR)
@@ -881,7 +819,7 @@ def main():
             sys.exit(EXIT_ALL_FAILED)
         sys.exit(EXIT_OK)
 
-    # Standard benchmark modes (scenario / hitrate / slo / agent).
+    # Standard benchmark modes (scenario / hitrate).
     import asyncio
 
     from echobench.runner import BenchmarkRunner

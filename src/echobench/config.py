@@ -11,226 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
-import re
 from typing import Optional
-
-# ── Flexible SLO constraints ──────────────────────────────────────────────────
-#
-# Syntax:  <metric>.<agg><sep><value_ms>
-#   metric: ttft | tpot | e2e        (case-insensitive)
-#   agg:    avg | min | max | p25 | p50 | p75 | p90 | p95 | p99 | p99.9 | ...
-#   sep:    <= | < | >= | >          (symbolic, quote it in a shell)
-#           : | =                    (shell-safe shorthand for <=)
-#           le | lt | ge | gt        (word form, shell-safe for every op)
-#
-# Examples:
-#   ttft.p99<=1500      P99 time-to-first-token at most 1500 ms
-#   tpot.avg<=30        average time-per-output-token at most 30 ms
-#   e2e.max<=30000      worst-case end-to-end latency at most 30 s
-#
-# Shell safety: '<' and '>' are redirection operators to bash/zsh, so
-# `--slo ttft.p99<=1500` unquoted makes the shell eat the operator and try to
-# read a file named `=1500` ("No such file or directory"). Either quote the
-# spec (`--slo 'ttft.p99<=1500'`) or use a separator without those characters:
-#
-#   --slo ttft.p99:1500            == ttft.p99<=1500
-#   --slo tpot.avg=30              == tpot.avg<=30
-#   --slo ttft.p99:le:1500         == ttft.p99<=1500
-#   --slo ttft.p99:ge:1500         == ttft.p99>=1500
-#   --slo 'ttft.p99<=1500,tpot.avg<=30,e2e.max<=30000'   (one quoted string)
-#
-# Multiple constraints AND together (repeat --slo, or comma/semicolon-separate
-# them inside one value). When --slo constraints are given they replace the
-# legacy --slo-ttft-ms/--slo-tpot-ms thresholds (which remain supported and are
-# converted to '<metric>.p{percentile}<={ms}' constraints).
-
-_SLO_HEAD_RE = re.compile(
-    r"^\s*(ttft|tpot|e2e)\s*\.\s*(avg|min|max|mean|p[0-9]+(?:\.[0-9]+)?)\s*(.*)$",
-    re.IGNORECASE | re.DOTALL,
-)
-
-_SLO_VALUE_RE = re.compile(r"^\s*([0-9]*\.?[0-9]+)\s*(?:ms)?\s*$", re.IGNORECASE)
-
-# Symbolic separators, longest first so '<=' is not read as '<' + '='.
-_SLO_SYMBOLS = (
-    ("<=", "<="), ("=<", "<="), ("≤", "<="),
-    (">=", ">="), ("=>", ">="), ("≥", ">="),
-    ("==", "<="),
-    ("<", "<"),
-    (">", ">"),
-    (":", "<="),
-    ("=", "<="),
-)
-
-_SLO_WORDS = {"le": "<=", "lte": "<=", "lt": "<", "ge": ">=", "gte": ">=", "gt": ">", "eq": "<="}
-
-_SLO_HINT = (
-    "expected '<metric>.<agg><op><value_ms>', e.g. ttft.p99<=1500, tpot.avg<=30, "
-    "e2e.max<=30000 (metrics: ttft|tpot|e2e; aggs: avg|min|max|p25|p50|p75|p90|p95|"
-    "p99|p99.9; ops: <=|<|>=|>). In a shell, '<' and '>' are redirection "
-    "operators — quote the spec (--slo 'ttft.p99<=1500') or use the shell-safe "
-    "separator form --slo ttft.p99:1500 (':' or '=' means '<=', and "
-    "'ttft.p99:le:1500' / 'ttft.p99:ge:1500' spell out the operator)."
-)
-
-
-@dataclasses.dataclass(frozen=True)
-class SloConstraint:
-    """One parsed SLO constraint, e.g. ``ttft.p99<=1500`` (milliseconds)."""
-
-    metric: str      # ttft | tpot | e2e
-    agg: str         # avg | min | max | p25 | p50 | p99.9 | ...
-    op: str          # <= | < | >= | >
-    value_ms: float
-
-    @property
-    def label(self) -> str:
-        """Full human-readable form, e.g. ``ttft.p99<=1500ms``."""
-        return f"{self.metric}.{self.agg}{self.op}{self.value_ms:g}ms"
-
-    @property
-    def column(self) -> str:
-        """Short table column header, e.g. ``ttft.p99``."""
-        return f"{self.metric}.{self.agg}"
-
-    @property
-    def _q(self) -> float:
-        """Percentile as a 0..1 fraction (0 for non-percentile aggs)."""
-        if self.agg[:1] in ("p", "P"):
-            return float(self.agg[1:]) / 100.0
-        return 0.0
-
-    def aggregate(self, values: list[float]) -> Optional[float]:
-        """Compute this constraint's aggregate over latency samples (ms).
-
-        Returns None when there are no samples. Percentiles use the same
-        linear-interpolation method as the runner's statistics.
-        """
-        if not values:
-            return None
-        s = sorted(values)
-        n = len(s)
-        a = self.agg.lower()
-        if a == "avg":
-            return sum(s) / n
-        if a == "min":
-            return s[0]
-        if a == "max":
-            return s[-1]
-        # Percentile (linear interpolation — matches runner._percentile).
-        if n == 1:
-            return s[0]
-        pos = self._q * (n - 1)
-        lo = int(pos)
-        hi = min(lo + 1, n - 1)
-        frac = pos - lo
-        return s[lo] * (1 - frac) + s[hi] * frac
-
-    def satisfied_by(self, agg_value: Optional[float]) -> bool:
-        if agg_value is None:
-            return False  # unmeasurable → cannot claim the SLO is met
-        if self.op == "<=":
-            return agg_value <= self.value_ms
-        if self.op == "<":
-            return agg_value < self.value_ms
-        if self.op == ">=":
-            return agg_value >= self.value_ms
-        if self.op == ">":
-            return agg_value > self.value_ms
-        return False
-
-
-def _parse_slo_tail(rest: str) -> tuple:
-    """Parse the ``<op><value>`` tail of an SLO spec into ``(op, value_ms)``.
-
-    Accepts the symbolic operators, the shell-safe ``:`` / ``=`` separator
-    (both meaning ``<=``), and the word operators ``le|lt|ge|gt`` — in any of
-    the equivalent spellings (``:1500``, ``<=1500``, ``:le:1500``, ``le 1500``).
-    """
-    text = rest.strip()
-    # Shell-safe separator form: a leading ':' or '=' is punctuation, not the op.
-    while text[:1] in (":", "="):
-        text = text[1:].strip()
-
-    op = ""
-    for sym, norm in _SLO_SYMBOLS:
-        if sym in ("<=", ">=", "<", ">", "≤", "≥") and text.startswith(sym):
-            op, text = norm, text[len(sym):].strip()
-            break
-    if not op:
-        wm = re.match(r"^([A-Za-z]+)\s*[:=]?\s*(.*)$", text, re.DOTALL)
-        if wm and wm.group(1).lower() in _SLO_WORDS:
-            op, text = _SLO_WORDS[wm.group(1).lower()], wm.group(2).strip()
-    if not op:
-        op = "<="  # bare 'metric.agg:1500' / 'metric.agg=1500' means '<='
-    while text[:1] in (":", "="):  # tolerate 'ttft.p99<=:1500'
-        text = text[1:].strip()
-
-    vm = _SLO_VALUE_RE.match(text)
-    if not vm:
-        raise ValueError(
-            f"invalid SLO threshold {rest.strip()!r}: expected a millisecond "
-            f"number such as 1500 or 1500ms. {_SLO_HINT}"
-        )
-    return op, float(vm.group(1))
-
-
-def parse_slo_constraint(spec: str) -> SloConstraint:
-    """Parse a constraint spec like ``ttft.p99<=1500`` into a SloConstraint.
-
-    Raises ValueError with a usage hint on malformed input.
-    """
-    raw = (spec or "").strip()
-    # Tolerate a spec that still carries its surrounding quotes (pasted from a
-    # shell one-liner or a YAML/env value).
-    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
-        raw = raw[1:-1].strip()
-    m = _SLO_HEAD_RE.match(raw)
-    if not m:
-        raise ValueError(f"invalid SLO constraint {spec!r}. {_SLO_HINT}")
-
-    metric, agg = m.group(1).lower(), m.group(2).lower()
-    if agg == "mean":
-        agg = "avg"
-
-    rest = m.group(3)
-    if not rest.strip():
-        # Classic shell trap: `--slo ttft.p99<=1500` unquoted — bash treats '<'
-        # as a redirection and hands EchoBench only the bare 'ttft.p99'.
-        raise ValueError(
-            f"invalid SLO constraint {spec!r}: no operator or threshold found "
-            "after the metric. If you wrote --slo ttft.p99<=1500 without quotes, "
-            "your shell consumed '<' as a redirection and EchoBench only received "
-            f"{spec!r} — quote it (--slo 'ttft.p99<=1500') or use the shell-safe "
-            "form --slo ttft.p99:1500. " + _SLO_HINT
-        )
-
-    op, value_ms = _parse_slo_tail(rest)
-    return SloConstraint(metric=metric, agg=agg, op=op, value_ms=value_ms)
-
-
-def split_slo_specs(specs) -> list:
-    """Flatten ``--slo`` values into individual specs.
-
-    Each value may itself carry several constraints separated by ',' or ';',
-    so ``--slo 'ttft.p99<=1500,tpot.avg<=30'`` works as one quoted argument.
-    """
-    if not specs:
-        return []
-    if isinstance(specs, str):
-        specs = [specs]
-    out = []
-    for item in specs:
-        for part in re.split(r"[,;]", str(item)):
-            part = part.strip()
-            if part:
-                out.append(part)
-    return out
-
-
-def parse_slo_specs(specs) -> list:
-    """Parse (and flatten) a collection of ``--slo`` specs."""
-    return [parse_slo_constraint(s) for s in split_slo_specs(specs)]
 
 
 @dataclasses.dataclass
@@ -240,8 +21,6 @@ class BenchmarkConfig:
     # ── Mode ──
     # "scenario" = multi-turn long-context workload (default).
     # "hitrate"  = controlled prefix-cache hit-rate test (prefill + measure).
-    # "slo"      = SLO-driven max-concurrency sweep (find max users meeting TTFT/TPOT).
-    # "agent"    = real agent-at-work perf (model runs coding tasks via tool calls).
     # "record"   = recording proxy: capture a real agent session as JSONL.
     # "replay"   = replay a recorded session against an endpoint.
     mode: str = "scenario"
@@ -270,30 +49,6 @@ class BenchmarkConfig:
     # benchmark_serving --request-rate semantics). 0 (default) = closed-loop:
     # pacing driven by --concurrency. When > 0, --concurrency is ignored.
     request_rate: float = 0.0
-
-    # ── SLO mode configuration (only with --mode slo) ──
-    # Flexible constraints, e.g. ("ttft.p99<=1500", "tpot.avg<=30", "e2e.max<=30000").
-    # When set they replace the legacy ttft/tpot thresholds below.
-    slo_constraints: tuple = ()
-    slo_ttft_ms: Optional[float] = None
-    slo_tpot_ms: Optional[float] = None
-    slo_percentile: float = 0.99
-    slo_error_rate: Optional[float] = None
-    slo_min_users: int = 1
-    slo_max_users: int = 100
-    slo_step_strategy: str = "geometric"
-    slo_step_turns: int = 5
-    slo_step_warmup_turns: int = 1
-    slo_step_timeout_s: int = 300
-    slo_step_reset_cache: bool = True
-
-    # ── Agent mode configuration (only with --mode agent) ──
-    agent_tasks: int = 4
-    agent_task_file: Optional[str] = None
-    agent_max_steps: int = 12
-    agent_max_tokens: int = 512
-    agent_shell_timeout: int = 30
-    agent_workdir: str = ""
 
     # ── Record mode configuration (only with --mode record) ──
     upstream_endpoint: str = ""  # the real LLM endpoint to forward to
@@ -379,7 +134,6 @@ class BenchmarkConfig:
         if not self.output:
             from datetime import datetime
             self.output = f"results_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-        self._normalize_slo_constraints()
         self._normalize_metrics_endpoints()
         self._parse_arrival_mode()
         self._apply_profile()
@@ -400,32 +154,6 @@ class BenchmarkConfig:
                     continue
                 flat.extend(s.strip() for s in str(item).split(",") if s.strip())
             self.metrics_endpoint = tuple(flat)
-
-    def _normalize_slo_constraints(self):
-        """Accept a comma-separated string (env var) or list (YAML) and validate
-        each spec eagerly — a clear ValueError beats a traceback mid-benchmark."""
-        raw = self.slo_constraints
-        if raw is None or raw == "":
-            self.slo_constraints = ()
-        else:
-            # Flat tuple of individual specs (a value may carry several).
-            self.slo_constraints = tuple(split_slo_specs(raw))
-        for spec in self.slo_constraints:
-            parse_slo_constraint(spec)
-
-    def effective_slo_constraints(self) -> list:
-        """Resolved constraint list: explicit --slo specs win; otherwise the
-        legacy --slo-ttft-ms/--slo-tpot-ms pair (at --slo-percentile) is
-        converted into equivalent constraints."""
-        if self.slo_constraints:
-            return parse_slo_specs(self.slo_constraints)
-        cons = []
-        pct = f"p{self.slo_percentile * 100:g}"
-        if self.slo_ttft_ms is not None:
-            cons.append(SloConstraint("ttft", pct, "<=", float(self.slo_ttft_ms)))
-        if self.slo_tpot_ms is not None:
-            cons.append(SloConstraint("tpot", pct, "<=", float(self.slo_tpot_ms)))
-        return cons
 
     def _apply_profile(self):
         """If context_profile is set, override the raw token fields."""
@@ -537,7 +265,7 @@ class BenchmarkConfig:
         if self.request_rate < 0:
             problems.append("request_rate must be >= 0 (0 = closed-loop; >0 = req/s).")
 
-        valid_modes = ("scenario", "hitrate", "slo", "agent", "record", "replay", "trace")
+        valid_modes = ("scenario", "hitrate", "record", "replay", "trace")
         if self.mode not in valid_modes:
             problems.append(f"unknown mode {self.mode!r} (expected one of {valid_modes}).")
 
@@ -572,24 +300,6 @@ class BenchmarkConfig:
                     f"hitrate: input_len ({self.input_len}) too small for "
                     f"prefix_len ({plen}) + boundary ({BOUNDARY_TOKENS})."
                 )
-        if self.mode == "slo":
-            if not self.slo_constraints and self.slo_ttft_ms is None and self.slo_tpot_ms is None:
-                problems.append(
-                    "slo: specify at least one constraint via --slo "
-                    "(e.g. ttft.p99<=1500, tpot.avg<=30, e2e.max<=30000) or the "
-                    "legacy --slo-ttft-ms / --slo-tpot-ms."
-                )
-            if self.slo_max_users < self.slo_min_users:
-                problems.append("slo: slo_max_users must be >= slo_min_users.")
-            if self.slo_step_turns < 1:
-                problems.append("slo: slo_step_turns must be >= 1.")
-            if not (0.0 < self.slo_percentile < 1.0):
-                problems.append("slo: slo_percentile must be in (0, 1).")
-        if self.mode == "agent":
-            if self.agent_tasks < 1:
-                problems.append("agent: agent_tasks must be >= 1.")
-            if self.agent_max_steps < 1:
-                problems.append("agent: agent_max_steps must be >= 1.")
         if self.mode == "record":
             if not self.upstream_endpoint:
                 problems.append("record: --upstream-endpoint is required.")
@@ -633,7 +343,7 @@ def load_env_config() -> dict:
     ECHOBENCH_MAX_TURNS → max_turns.
 
     Values are coerced to the field's declared type (int/float/bool, unwrapping
-    Optional), so ``ECHOBENCH_SLO_TTFT_MS=200`` enters as 200.0, not "200".
+    Optional), so ``ECHOBENCH_HIT_RATE=0.5`` enters as 0.5, not "0.5".
     """
     prefix = _env_prefix()
     field_names = {f.name for f in dataclasses.fields(BenchmarkConfig)}

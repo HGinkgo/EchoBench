@@ -74,20 +74,6 @@ def _verdict_from_grades(grades: List[str]) -> str:
     return "MARGINAL"
 
 
-def _percentile(values: list, q: float) -> float:
-    if not values:
-        return 0.0
-    s = sorted(values)
-    n = len(s)
-    if n == 1:
-        return s[0]
-    pos = q * (n - 1)
-    lo = int(pos)
-    hi = min(lo + 1, n - 1)
-    frac = pos - lo
-    return s[lo] * (1 - frac) + s[hi] * frac
-
-
 def _bar(value: float, max_val: float, width: int = 30, fill: str = "█", empty: str = "░") -> str:
     """Render a horizontal ASCII bar."""
     if max_val <= 0:
@@ -180,52 +166,6 @@ def _hitrate_verdict(result: Dict) -> Dict:
     }
 
 
-def _slo_verdict(result: Dict) -> Dict:
-    summary = result.get("summary", {})
-    max_users = summary.get("max_sustained_users", 0)
-    steps = result.get("capacity_curve", [])
-
-    if max_users > 0:
-        overall = "GOOD"
-    elif steps:
-        overall = "MARGINAL"
-    else:
-        overall = "POOR"
-
-    return {
-        "overall": overall,
-        "max_sustained_users": max_users,
-        "slo_label": summary.get("slo", ""),
-        "steps_tested": summary.get("steps_tested", 0),
-    }
-
-
-def _agent_verdict(result: Dict) -> Dict:
-    summary = result.get("summary", {})
-    ttft = summary.get("ttft", {}).get("P50")
-    tasks = summary.get("tasks_finished", 0)
-    total = summary.get("tasks_run", 1)
-    finish_rate = tasks / total if total else 0
-
-    ttft_v, ttft_f = _ttft_grade(ttft)
-    if finish_rate >= 0.75:
-        finish_v = "GOOD"
-    elif finish_rate >= 0.25:
-        finish_v = "MARGINAL"
-    else:
-        finish_v = "POOR"
-
-    return {
-        "overall": _verdict_from_grades([ttft_v, finish_v]),
-        "p50_ttft_ms": ttft,
-        "ttft_grade": ttft_v,
-        "ttft_feel": ttft_f,
-        "tasks_finished": tasks,
-        "tasks_run": total,
-        "finish_rate": finish_rate,
-    }
-
-
 def _trace_verdict(result: Dict) -> Dict:
     """Verdict for trace-based KV-cache simulation results."""
     summary = result.get("summary", {})
@@ -276,10 +216,6 @@ def compute_verdict(result: Dict) -> Dict:
     mode = result.get("summary", {}).get("mode") or result.get("config", {}).get("mode", "scenario")
     if mode == "hitrate":
         return _hitrate_verdict(result)
-    if mode == "slo":
-        return _slo_verdict(result)
-    if mode == "agent":
-        return _agent_verdict(result)
     if mode == "trace":
         return _trace_verdict(result)
     return _scenario_verdict(result)
@@ -317,13 +253,6 @@ def _key_findings(result: Dict, verdict: Dict) -> List[str]:
         measured = verdict.get("measured_hit_rate")
         if target is not None and measured is not None:
             findings.append(f"Target hit rate: {target*100:.1f}%  |  Measured: {measured*100:.1f}%")
-    elif mode == "slo":
-        max_u = verdict.get("max_sustained_users", 0)
-        findings.append(f"Max sustained users meeting SLO: {max_u}")
-        findings.append(f"SLO criteria: {verdict.get('slo_label', '(none)')}")
-    elif mode == "agent":
-        fr = verdict.get("finish_rate", 0)
-        findings.append(f"Task completion rate: {fr*100:.0f}% ({verdict['tasks_finished']}/{verdict['tasks_run']})")
     elif mode == "trace":
         hr = verdict.get("hit_rate", 0)
         ceil = verdict.get("ceiling", 0)
@@ -376,12 +305,6 @@ def _md_header(result: Dict) -> str:
         lines.append(f"| Input Len | {summary.get('input_len', 'N/A')} |")
         lines.append(f"| Prefix Len | {summary.get('prefix_len', 'N/A')} |")
         lines.append(f"| Concurrency | {cfg.get('concurrency', 1)} |")
-    elif mode == "slo":
-        lines.append(f"| SLO | {summary.get('slo', 'N/A')} |")
-        lines.append(f"| Max Users | {summary.get('max_sustained_users', 0)} |")
-    elif mode == "agent":
-        lines.append(f"| Tasks | {summary.get('tasks_run', 'N/A')} |")
-        lines.append(f"| Max Steps | {cfg.get('agent_max_steps', 'N/A')} |")
     elif mode == "trace":
         lines.append(f"| Requests | {summary.get('request_count', 'N/A')} |")
         lines.append(f"| Total Tokens | {summary.get('total_input_tokens', 0):,} |")
@@ -419,10 +342,6 @@ def _md_verdict(verdict: Dict) -> str:
             f"- **Measured hit rate:** {verdict['measured_hit_rate']*100:.2f}% "
             f"(target: {verdict.get('target_hit_rate', 0)*100:.2f}%)"
         )
-    if verdict.get("max_sustained_users") is not None:
-        lines.append(f"- **Max sustained users:** {verdict['max_sustained_users']}")
-    if verdict.get("finish_rate") is not None:
-        lines.append(f"- **Task completion:** {verdict['finish_rate']*100:.0f}%")
     if verdict.get("replay_decode_tok_s") is not None:
         lines.append(
             f"- **Real replay decode:** {_fmt_toks(verdict['replay_decode_tok_s'])} tok/s"
@@ -445,7 +364,7 @@ def _md_summary_table(result: Dict) -> str:
     """Per-user summary table (scenario mode) or per-request (hitrate)."""
     mode = result.get("summary", {}).get("mode", "scenario")
     users = result.get("users", [])
-    if not users and mode not in ("hitrate", "slo", "agent", "trace", "replay", "record"):
+    if not users and mode not in ("hitrate", "trace", "replay", "record"):
         return ""
 
     lines = ["## Summary", ""]
@@ -480,49 +399,6 @@ def _md_summary_table(result: Dict) -> str:
             pct = s.get(key, {})
             if pct:
                 lines.append(f"| {key} P50 | {_fmt_ms(pct.get('P50'))} |")
-    elif mode == "slo":
-        steps = result.get("capacity_curve", [])
-        summary = result.get("summary", {})
-        # New-style results carry per-constraint values; fall back to the
-        # legacy P{percentile} TTFT/TPOT columns for old result files.
-        cons = summary.get("slo_constraints") or []
-        has_values = bool(steps) and all(
-            isinstance(s.get("constraint_values"), dict) for s in steps
-        )
-        if cons and has_values:
-            headers = ["Users"] + [f"{c['metric']}.{c['agg']}" for c in cons] + ["Error", "SLO"]
-            lines.append("| " + " | ".join(headers) + " |")
-            lines.append("|" + "|".join(["---"] * (len(headers))) + "|")
-            for step in steps:
-                cells = [str(step["n_users"])]
-                for c in cons:
-                    v = (step.get("constraint_values") or {}).get(c["label"])
-                    cells.append(_fmt_ms(v))
-                cells.append(f"{step.get('error_rate', 0)*100:.1f}%")
-                cells.append("✅" if step.get("slo_met") else "❌")
-                lines.append("| " + " | ".join(cells) + " |")
-        else:
-            lines.append("| Users | P99 TTFT | P99 TPOT | Error | SLO |")
-            lines.append("|-------|----------|----------|-------|-----|")
-            for step in steps:
-                tpot_s = f"{step['p_tpot_ms']:.2f}ms" if step.get('p_tpot_ms') else "N/A"
-                lines.append(
-                    f"| {step['n_users']} | {_fmt_ms(step.get('p_ttft_ms'))} | "
-                    f"{tpot_s} | {step.get('error_rate', 0)*100:.1f}% | "
-                    f"{'✅' if step.get('slo_met') else '❌'} |"
-                )
-    elif mode == "agent":
-        tasks = result.get("tasks", [])
-        lines.append("| Task | Steps | Finished | Wall(s) | In Tok | Out Tok |")
-        lines.append("|------|-------|----------|---------|--------|---------|")
-        for t in tasks:
-            lines.append(
-                f"| {t.get('task_id', -1)} | {t.get('steps', 0)} | "
-                f"{'yes' if t.get('finished') else 'no'} | "
-                f"{t.get('total_wall_s', 0):.2f} | "
-                f"{t.get('total_input_tokens', 0):,} | "
-                f"{t.get('total_output_tokens', 0):,} |"
-            )
     elif mode == "trace":
         s = result.get("summary", {})
         lines.append("| Metric | Value |")

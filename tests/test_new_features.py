@@ -156,27 +156,6 @@ class TestTranslators:
         assert oai["tool_call_id"] == "call_1"
         assert oai["content"] == "file contents here"
 
-    def test_openai_to_anthropic_text(self):
-        from echobench.translators import openai_to_anthropic_message
-        msg = {"role": "user", "content": "hello"}
-        ant = openai_to_anthropic_message(msg)
-        assert ant["role"] == "user"
-        assert ant["content"] == "hello"
-
-    def test_openai_tool_call_to_anthropic(self):
-        from echobench.translators import openai_to_anthropic_message
-        msg = {"role": "assistant", "content": "thinking...", "tool_calls": [
-            {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "x"}'}},
-        ]}
-        ant = openai_to_anthropic_message(msg)
-        assert ant["role"] == "assistant"
-        blocks = ant["content"]
-        assert any(b["type"] == "text" for b in blocks)
-        assert any(b["type"] == "tool_use" for b in blocks)
-        tu = next(b for b in blocks if b["type"] == "tool_use")
-        assert tu["name"] == "read_file"
-        assert tu["input"] == {"path": "x"}
-
     def test_detect_api_type(self):
         from echobench.translators import detect_api_type
         assert detect_api_type("https://api.anthropic.com/v1/messages") == "anthropic"
@@ -195,16 +174,12 @@ class TestTranslators:
         assert normalize_endpoint("https://api.anthropic.com/v1/messages", "anthropic") == "https://api.anthropic.com/v1/messages"
 
     def test_tool_schema_translation(self):
-        from echobench.translators import anthropic_tools_to_openai, openai_tools_to_anthropic
+        from echobench.translators import anthropic_tools_to_openai
         anthropic_tools = [{"name": "read_file", "description": "Read a file",
                              "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}}]
         oai_tools = anthropic_tools_to_openai(anthropic_tools)
         assert oai_tools[0]["type"] == "function"
         assert oai_tools[0]["function"]["name"] == "read_file"
-        # Round-trip
-        ant_tools = openai_tools_to_anthropic(oai_tools)
-        assert ant_tools[0]["name"] == "read_file"
-        assert ant_tools[0]["input_schema"]["properties"]["path"]["type"] == "string"
 
     def test_streaming_accumulator(self):
         from echobench.translators import StreamingToolCallAccumulator
@@ -329,29 +304,6 @@ class TestReport:
         assert v["overall"] == "MARGINAL"
         assert v["measured_hit_rate"] == 0.70
 
-    def test_slo_verdict(self):
-        from echobench.report import compute_verdict
-        r = {
-            "summary": {"mode": "slo", "max_sustained_users": 16, "slo": "TTFT P99<=1000",
-                        "steps_tested": 4},
-            "capacity_curve": [{"n_users": 16, "slo_met": True}],
-            "config": {}, "timing": {},
-        }
-        v = compute_verdict(r)
-        assert v["overall"] == "GOOD"
-        assert v["max_sustained_users"] == 16
-
-    def test_agent_verdict(self):
-        from echobench.report import compute_verdict
-        r = {
-            "summary": {"mode": "agent", "tasks_run": 4, "tasks_finished": 3,
-                        "ttft": {"P50": 400.0}},
-            "tasks": [], "config": {}, "timing": {},
-        }
-        v = compute_verdict(r)
-        assert v["overall"] == "GOOD"
-        assert v["finish_rate"] == 0.75
-
     def test_load_result(self, tmp_path):
         from echobench.report import load_result
         r = _make_scenario_result()
@@ -465,49 +417,3 @@ class TestHasAllFailures:
         c = BenchmarkConfig(mode="scenario", endpoint="http://x", model="m")
         runner = BenchmarkRunner(c)
         assert runner._has_all_failures()
-
-
-# ── Reasoning token fields in agent ───────────────────────────────────────────
-
-class TestReasoningTokens:
-    def test_turn_result_has_reasoning_fields(self):
-        from echobench.agent import TurnResult
-        tr = TurnResult(
-            ttft_ms=500.0, e2e_ms=2000.0, input_tokens=1000, output_tokens=500,
-            content="hello", tool_calls=[], finish_reason="stop",
-        )
-        assert tr.ttft_thinking_ms is None
-        assert tr.ttft_visible_ms is None
-        assert tr.thinking_tokens == 0
-        assert tr.thinking_overhead_ms == 0.0
-
-    def test_agent_turn_record_has_reasoning_fields(self):
-        from echobench.agent import AgentTurnRecord
-        r = AgentTurnRecord(
-            turn=1, ttft_ms=500.0, e2e_ms=2000.0, input_tokens=1000,
-            output_tokens=500, tool_calls=1, tool_time_ms=100.0,
-            finish_reason="stop",
-        )
-        assert r.ttft_thinking_ms is None
-        assert r.thinking_tokens == 0
-
-    def test_agent_result_to_dict_includes_reasoning(self):
-        from echobench.agent import AgentRunResult, AgentTurnRecord
-        from echobench.runner import BenchmarkRunner
-        r = AgentRunResult(
-            task_id=0, steps=1, finished=True, total_wall_s=2.0,
-            total_input_tokens=100, total_output_tokens=50,
-            turns=[AgentTurnRecord(
-                turn=1, ttft_ms=500.0, e2e_ms=2000.0, input_tokens=100,
-                output_tokens=50, tool_calls=0, tool_time_ms=0.0,
-                finish_reason="stop",
-                ttft_thinking_ms=300.0, ttft_visible_ms=500.0,
-                thinking_tokens=42, thinking_overhead_ms=200.0,
-            )],
-        )
-        d = BenchmarkRunner._agent_result_to_dict(r)
-        turn = d["turns"][0]
-        assert turn["ttft_thinking_ms"] == 300.0
-        assert turn["ttft_visible_ms"] == 500.0
-        assert turn["thinking_tokens"] == 42
-        assert turn["thinking_overhead_ms"] == 200.0

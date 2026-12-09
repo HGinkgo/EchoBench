@@ -43,7 +43,7 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONUNBUFFERED=1 \
     ECHOBENCH_HISTORY=/app/results/echobench_history.jsonl
 
-# Install the built wheel with every runtime extra (agent / record / replay /
+# Install the built wheel with every runtime extra (record / replay /
 # mock-server). `dev` is intentionally excluded: no pytest, ruff, or test deps.
 # build-essential exists only for this layer — some transitive sdists may need
 # to compile on arm64 — and is purged before the layer is committed, so the
@@ -53,7 +53,7 @@ RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends build-essential git ca-certificates; \
     whl="$(ls /tmp/*.whl)"; \
-    python -m pip install --no-cache-dir "echobench[agent,record,replay,mock-server] @ file://${whl}"; \
+    python -m pip install --no-cache-dir "echobench[record,replay,mock-server] @ file://${whl}"; \
     rm -f /tmp/*.whl; \
     apt-get purge -y --auto-remove build-essential; \
     rm -rf /var/lib/apt/lists/*

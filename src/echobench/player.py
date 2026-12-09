@@ -28,6 +28,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from echobench.stats import percentile
+
 logger = logging.getLogger("echobench")
 
 
@@ -485,21 +487,6 @@ class ReplayPlayer:
     async def close(self):
         if self._client:
             await self._client.aclose()
-
-
-def percentile(vals: List[float], q: float) -> Optional[float]:
-    """Linear-interpolated percentile (q in [0,1]); None for empty input."""
-    if not vals:
-        return None
-    s = sorted(vals)
-    n = len(s)
-    if n == 1:
-        return s[0]
-    pos = q * (n - 1)
-    lo = int(pos)
-    hi = min(lo + 1, n - 1)
-    frac = pos - lo
-    return s[lo] * (1 - frac) + s[hi] * frac
 
 
 def summarize_replay(results: List[ReplayResult]) -> Dict:

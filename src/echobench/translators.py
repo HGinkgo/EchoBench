@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 # ── Message translation: Anthropic → OpenAI ────────────────────────────────────
 
@@ -124,68 +124,6 @@ def anthropic_messages_to_openai(messages: List[Dict]) -> List[Dict]:
     return out
 
 
-# ── Message translation: OpenAI → Anthropic ──────────────────────────────────
-
-
-def openai_to_anthropic_message(msg: Dict) -> Dict:
-    """Convert one OpenAI message to Anthropic shape.
-
-    OpenAI → Anthropic block mapping:
-        text content         → {"type": "text", "text": "..."}
-        tool_calls           → {"type": "tool_use", "id", "name", "input"}
-        role="tool" message  → {"type": "tool_result", "tool_use_id", "content"}
-    """
-    role = msg.get("role", "user")
-
-    if role == "tool":
-        return {
-            "role": "user",
-            "content": [{
-                "type": "tool_result",
-                "tool_use_id": msg.get("tool_call_id", ""),
-                "content": msg.get("content", ""),
-            }],
-        }
-
-    if role == "assistant":
-        blocks: List[Dict] = []
-        if msg.get("content"):
-            blocks.append({"type": "text", "text": msg["content"]})
-        for tc in msg.get("tool_calls", []):
-            fn = tc.get("function", {})
-            try:
-                inp = json.loads(fn.get("arguments", "{}"))
-            except (json.JSONDecodeError, TypeError):
-                inp = {}
-            blocks.append({
-                "type": "tool_use",
-                "id": tc.get("id", f"call_{uuid.uuid4().hex[:8]}"),
-                "name": fn.get("name", ""),
-                "input": inp,
-            })
-        return {"role": "assistant", "content": blocks or [{"type": "text", "text": ""}]}
-
-    # User message
-    return {"role": "user", "content": msg.get("content", "")}
-
-
-def openai_messages_to_anthropic(messages: List[Dict]) -> List[Dict]:
-    """Convert a full OpenAI message list to Anthropic format.
-
-    Consecutive user messages (from tool_result splits) are merged into one
-    message with multiple content blocks, matching Anthropic's API contract.
-    """
-    raw = [openai_to_anthropic_message(m) for m in messages]
-    merged: List[Dict] = []
-    for msg in raw:
-        if (merged and msg["role"] == "user" and merged[-1]["role"] == "user"
-                and isinstance(msg["content"], list) and isinstance(merged[-1]["content"], list)):
-            merged[-1]["content"].extend(msg["content"])
-        else:
-            merged.append(msg)
-    return merged
-
-
 # ── Tool schema translation ───────────────────────────────────────────────────
 
 
@@ -204,19 +142,6 @@ def anthropic_tools_to_openai(tools: List[Dict]) -> List[Dict]:
                 "description": t.get("description", ""),
                 "parameters": t.get("input_schema", {"type": "object", "properties": {}}),
             },
-        })
-    return out
-
-
-def openai_tools_to_anthropic(tools: List[Dict]) -> List[Dict]:
-    """Convert OpenAI function tools to Anthropic tool definitions."""
-    out = []
-    for t in tools:
-        fn = t.get("function", t)
-        out.append({
-            "name": fn.get("name", ""),
-            "description": fn.get("description", ""),
-            "input_schema": fn.get("parameters", {"type": "object", "properties": {}}),
         })
     return out
 
@@ -358,71 +283,6 @@ def openai_chunk_to_anthropic_events(
         })
 
     return events, new_started
-
-
-def anthropic_event_to_openai_chunk(event: Dict, model: str, msg_id: str) -> Optional[Dict]:
-    """Translate one Anthropic SSE event into an OpenAI streaming chunk.
-
-    Returns None for events that don't map to OpenAI chunks (e.g. message_start).
-    """
-    etype = event.get("event", "")
-    data = event.get("data", {})
-
-    if etype == "message_start":
-        return None  # no OpenAI equivalent; the first content chunk starts the stream
-
-    if etype == "content_block_delta":
-        delta = data.get("delta", {})
-        dtype = delta.get("type", "")
-        if dtype == "text_delta":
-            return {
-                "id": msg_id,
-                "object": "chat.completion.chunk",
-                "model": model,
-                "choices": [{"index": 0, "delta": {"content": delta.get("text", "")}, "finish_reason": None}],
-            }
-        if dtype == "input_json_delta":
-            # Partial tool call arguments — emit as tool_calls delta.
-            idx = data.get("index", 0)
-            return {
-                "id": msg_id,
-                "object": "chat.completion.chunk",
-                "model": model,
-                "choices": [{"index": 0, "delta": {
-                    "tool_calls": [{"index": idx, "function": {"arguments": delta.get("partial_json", "")}}],
-                }, "finish_reason": None}],
-            }
-
-    if etype == "content_block_start":
-        block = data.get("content_block", {})
-        if block.get("type") == "tool_use":
-            idx = data.get("index", 0)
-            return {
-                "id": msg_id,
-                "object": "chat.completion.chunk",
-                "model": model,
-                "choices": [{"index": 0, "delta": {
-                    "tool_calls": [{"index": idx, "id": block.get("id", ""),
-                                    "type": "function",
-                                    "function": {"name": block.get("name", "")}}],
-                }, "finish_reason": None}],
-            }
-
-    if etype == "message_delta":
-        stop_reason = data.get("delta", {}).get("stop_reason")
-        if stop_reason:
-            finish = "tool_calls" if stop_reason == "tool_use" else "stop"
-            return {
-                "id": msg_id,
-                "object": "chat.completion.chunk",
-                "model": model,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
-            }
-
-    if etype == "message_stop":
-        return None  # stream ends naturally
-
-    return None
 
 
 # ── Endpoint/URL helpers ──────────────────────────────────────────────────────

@@ -18,6 +18,7 @@ from tqdm import tqdm
 from echobench.config import BenchmarkConfig
 from echobench.context import UserContext
 from echobench.scheduler import get_scheduler
+from echobench.stats import percentiles as _percentiles
 from echobench.system_metrics import SystemMetricsPoller
 from echobench.tokenizer import TokenizerManager
 
@@ -78,45 +79,6 @@ def _summarize_error(raw, limit: int = 240) -> str:
     return summary
 
 
-def _percentile(values: list[float], q: float) -> float:
-    """Linear-interpolation percentile (matches numpy's default 'linear' method).
-
-    Robust for any sample size: returns the single value when N==1, interpolates
-    between adjacent samples otherwise, and never indexes out of range.
-    """
-    if not values:
-        return 0.0
-    s = sorted(values)
-    n = len(s)
-    if n == 1:
-        return s[0]
-    # Position in [0, n-1] with linear interpolation between neighbors.
-    pos = q * (n - 1)
-    lo = int(pos)
-    hi = min(lo + 1, n - 1)
-    frac = pos - lo
-    return s[lo] * (1 - frac) + s[hi] * frac
-
-
-def _percentiles(values: list[float]) -> dict:
-    """Compute avg, P50, P75, P99, min, max from a list of values."""
-    if not values:
-        return {}
-    s = sorted(values)
-    n = len(s)
-    return {
-        "avg": statistics.mean(s),
-        "min": s[0],
-        "P25": _percentile(values, 0.25),
-        "P50": _percentile(values, 0.50),
-        "P75": _percentile(values, 0.75),
-        "P90": _percentile(values, 0.90),
-        "P99": _percentile(values, 0.99),
-        "max": s[-1],
-        "N": n,
-    }
-
-
 def _fmt_val(v: float, unit: str = "", precision: int = 2) -> str:
     if v is None:
         return "N/A"
@@ -124,6 +86,31 @@ def _fmt_val(v: float, unit: str = "", precision: int = 2) -> str:
     if unit:
         s += f" {unit}"
     return s
+
+
+def _build_evalscope_client(es_args, concurrency: int, verbose: bool):
+    """Lazily import EvalScope perf components and build plugin/client/accumulator.
+
+    EvalScope is a heavy optional dependency; importing it here (rather than at
+    module load) keeps the CLI and the record/replay paths free of it. Returns
+    ``(api_plugin, http_client, accumulator)``. Shared by the scenario and
+    hit-rate paths, which differ only in how they prepare ``es_args`` and which
+    concurrency they pass.
+    """
+    from evalscope.perf.core.http_client import AioHttpClient
+    from evalscope.perf.plugin.api.openai_api import OpenaiPlugin
+    from evalscope.perf.utils.benchmark_util import MetricsAccumulator
+
+    api_plugin = OpenaiPlugin(es_args)
+    http_client = AioHttpClient(es_args, api_plugin)
+    # evalscope's logger.py runs logging.basicConfig(force=True) at import,
+    # which overrides our earlier quieting — re-apply now that evalscope is
+    # imported and its objects constructed, so its ERROR tracebacks don't
+    # break the progress bar in non-verbose mode.
+    from echobench.logging_setup import quiet_third_party
+    quiet_third_party(verbose)
+    accumulator = MetricsAccumulator(concurrency=concurrency, rate=-1)
+    return api_plugin, http_client, accumulator
 
 
 class BenchmarkRunner:
@@ -191,37 +178,16 @@ class BenchmarkRunner:
         if self.config.mode == "hitrate":
             await self._run_hitrate()
             return
-        if self.config.mode == "slo":
-            await self._run_slo()
-            return
-        if self.config.mode == "agent":
-            await self._run_agent()
-            return
 
         # 1. Initialize tokenizer
         _ = self.tokenizer_manager.tokenizer
 
         # 2. Initialize EvalScope components
-        from evalscope.perf.core.http_client import AioHttpClient
-        from evalscope.perf.plugin.api.openai_api import OpenaiPlugin
-        from evalscope.perf.utils.benchmark_util import MetricsAccumulator
-
         es_args = self.config.to_evalscope_args()
         es_args.parallel = es_args.parallel[0] if isinstance(es_args.parallel, list) else es_args.parallel
         es_args.number = es_args.number[0] if isinstance(es_args.number, list) else es_args.number
-
-        self._api_plugin = OpenaiPlugin(es_args)
-        self._http_client = AioHttpClient(es_args, self._api_plugin)
-        # evalscope's logger.py runs logging.basicConfig(force=True) at import,
-        # which overrides our earlier quieting — re-apply now that evalscope is
-        # imported and its objects constructed, so its ERROR tracebacks don't
-        # break the progress bar in non-verbose mode.
-        from echobench.logging_setup import quiet_third_party
-        quiet_third_party(self.config.verbose)
-        self._accumulator = MetricsAccumulator(
-            concurrency=self.config.num_users,
-            rate=-1,
-        )
+        self._api_plugin, self._http_client, self._accumulator = _build_evalscope_client(
+            es_args, self.config.num_users, self.config.verbose)
 
         # Pre-flight health check: send one tiny request and fail fast if the
         # endpoint is unreachable/wrong — avoids burning minutes of content
@@ -399,20 +365,13 @@ class BenchmarkRunner:
 
         # 1. Initialize tokenizer + EvalScope client + metrics poller (shared infra).
         _ = self.tokenizer_manager.tokenizer
-        from evalscope.perf.core.http_client import AioHttpClient
-        from evalscope.perf.plugin.api.openai_api import OpenaiPlugin
-        from evalscope.perf.utils.benchmark_util import MetricsAccumulator
-
         es_args = self.config.to_evalscope_args()
         es_args.parallel = es_args.parallel[0] if isinstance(es_args.parallel, list) else es_args.parallel
         es_args.number = es_args.number[0] if isinstance(es_args.number, list) else es_args.number
         es_args.max_tokens = self.config.output_len
         es_args.parallel = self.config.concurrency
-        self._api_plugin = OpenaiPlugin(es_args)
-        self._http_client = AioHttpClient(es_args, self._api_plugin)
-        from echobench.logging_setup import quiet_third_party
-        quiet_third_party(self.config.verbose)
-        self._accumulator = MetricsAccumulator(concurrency=self.config.concurrency, rate=-1)
+        self._api_plugin, self._http_client, self._accumulator = _build_evalscope_client(
+            es_args, self.config.concurrency, self.config.verbose)
 
         await self._preflight_check()
 
@@ -606,304 +565,6 @@ class BenchmarkRunner:
             rec["status_code"] = bd.status_code
         return rec
 
-    # ────────────────────────── SLO mode ──────────────────────────
-
-    async def _run_slo(self):
-        """SLO-driven max-concurrency sweep.
-
-        Sweeps the number of concurrent users N (closed-loop: each user sends
-        back-to-back multi-turn requests). At each N, measures P{slo_percentile}
-        of TTFT/TPOT over a fixed turn window (excluding warmup) and checks the
-        SLO. Ramps geometrically to find the knee, then binary-refines the exact
-        max N that still meets the SLO. Reuses the scenario workload.
-        """
-        # 1. Shared infra: tokenizer, EvalScope client, content.
-        _ = self.tokenizer_manager.tokenizer
-        from evalscope.perf.core.http_client import AioHttpClient
-        from evalscope.perf.plugin.api.openai_api import OpenaiPlugin
-
-        from echobench.logging_setup import quiet_third_party
-
-        es_args = self.config.to_evalscope_args()
-        es_args.parallel = es_args.parallel[0] if isinstance(es_args.parallel, list) else es_args.parallel
-        es_args.number = es_args.number[0] if isinstance(es_args.number, list) else es_args.number
-        es_args.parallel = self.config.slo_max_users  # pool big enough for the sweep
-        self._api_plugin = OpenaiPlugin(es_args)
-        self._http_client = AioHttpClient(es_args, self._api_plugin)
-        quiet_third_party(self.config.verbose)
-
-        await self._preflight_check()
-
-        # 2. Generate content once. Build a pool of distinct user prefixes
-        #    (capped so generation stays fast) reused across steps via modulo.
-        logger.info("Generating system prefix (%d tokens)...", self.config.system_prefix_tokens)
-        if self.config.system_prefix_source == "random":
-            self._system_prefix_content = await self._gen_off_thread(
-                self.tokenizer_manager.generate_random_content, self.config.system_prefix_tokens
-            )
-        else:
-            self._system_prefix_content = await self._gen_off_thread(
-                self.tokenizer_manager.generate_content_from_file,
-                self.config.system_prefix_source, self.config.system_prefix_tokens,
-            )
-        prefix_pool = min(self.config.slo_max_users, 32)
-        logger.info("Generating %d user prefixes (%d tokens each)...", prefix_pool, self.config.user_prefix_tokens)
-        for uid in range(prefix_pool):
-            self._user_prefix_contents[uid] = await self._gen_off_thread(
-                self.tokenizer_manager.generate_random_content, self.config.user_prefix_tokens
-            )
-            await asyncio.sleep(0)
-        logger.info("Generating per-turn input (%d tokens)...", self.config.input_tokens_per_turn)
-        self._turn_input_content = await self._gen_off_thread(
-            self.tokenizer_manager.generate_random_content, self.config.input_tokens_per_turn
-        )
-
-        setup_time = time.monotonic() - self._setup_start_time
-        logger.info("Setup complete in %.2fs — starting SLO sweep", setup_time)
-        self._bench_start_time = time.monotonic()
-
-        slo_label = self._slo_label()
-        logger.info(
-            "SLO sweep: N %d..%d (%s), %d measured + %d warmup turns/step, SLO=%s",
-            self.config.slo_min_users, self.config.slo_max_users,
-            self.config.slo_step_strategy, self.config.slo_step_turns,
-            self.config.slo_step_warmup_turns, slo_label,
-        )
-
-        # 3. Geometric/linear ramp to find the knee region.
-        steps: List[Dict] = []
-        last_good: Optional[int] = None
-        first_bad: Optional[int] = None
-        n = self.config.slo_min_users
-        while n <= self.config.slo_max_users:
-            step = await self._run_slo_step(n)
-            steps.append(step)
-            if step["slo_met"]:
-                last_good = n
-                n = self._next_n(n)
-            else:
-                first_bad = n
-                break
-
-        # 4. Binary-refine between last_good and first_bad for the exact knee.
-        if last_good is not None and first_bad is not None and first_bad - last_good > 1:
-            logger.info("Refining between N=%d (ok) and N=%d (bad) ...", last_good, first_bad)
-            lo, hi = last_good + 1, first_bad - 1
-            while lo <= hi:
-                mid = (lo + hi) // 2
-                step = await self._run_slo_step(mid)
-                steps.append(step)
-                if step["slo_met"]:
-                    last_good = mid
-                    lo = mid + 1
-                else:
-                    hi = mid - 1
-
-        bench_time_s = time.monotonic() - self._bench_start_time
-        max_users = last_good if last_good is not None else 0
-        # Sort steps by N for display (ramp + refine are out of order).
-        steps.sort(key=lambda s: s["n_users"])
-
-        await self._finalize_slo(steps, max_users, bench_time_s, setup_time)
-
-    def _slo_label(self) -> str:
-        parts = [c.label for c in self.config.effective_slo_constraints()]
-        if self.config.slo_error_rate is not None:
-            parts.append(f"err<={self.config.slo_error_rate*100:.1f}%")
-        return ", ".join(parts) or "(no SLO)"
-
-    def _slo_verdict(self, metric_lists: Dict[str, List[float]], err_rate: float,
-                     timed_out: bool) -> Dict:
-        """Evaluate every configured SLO constraint against one step's samples.
-
-        ``metric_lists`` maps metric name (ttft/tpot/e2e) → list of latency
-        samples in ms. Returns {"met": bool, "values": {label: aggregate}} —
-        a constraint whose metric has no samples counts as NOT met.
-        """
-        constraints = self.config.effective_slo_constraints()
-        values = {
-            c.label: c.aggregate(metric_lists.get(c.metric, []))
-            for c in constraints
-        }
-        met = (not timed_out) and all(c.satisfied_by(values[c.label]) for c in constraints)
-        if self.config.slo_error_rate is not None and err_rate > self.config.slo_error_rate:
-            met = False
-        return {"met": met, "values": values}
-
-    def _next_n(self, n: int) -> int:
-        if self.config.slo_step_strategy == "geometric":
-            return max(n + 1, n * 2)
-        return n + 1
-
-    async def _run_slo_step(self, n_users: int) -> Dict:
-        """Run one concurrency step: n_users × (warmup+measure) turns. Returns
-        a step summary with P{percentile} TTFT/TPOT, error rate, SLO verdict."""
-        logger.info("  Step N=%d ...", n_users)
-        if self.config.slo_step_reset_cache:
-            await self._reset_prefix_caches()
-
-        total_turns = self.config.slo_step_warmup_turns + self.config.slo_step_turns
-        # Fresh contexts per step (independent conversation state).
-        contexts = {
-            uid: UserContext(
-                user_id=uid,
-                system_prefix=self._system_prefix_content,
-                user_prefix_tokens=self.config.user_prefix_tokens,
-                user_prefix_content=self._user_prefix_contents[uid % len(self._user_prefix_contents)],
-                input_tokens_per_turn=self.config.input_tokens_per_turn,
-                max_context_tokens=self.config.max_context_tokens,
-                compaction_prefix_increment=self.config.compaction_prefix_increment,
-                max_turns=total_turns,
-            )
-            for uid in range(n_users)
-        }
-        records: List[Dict] = []
-
-        async def _one(uid):
-            ctx = contexts[uid]
-            for turn_id in range(1, total_turns + 1):
-                if self._shutdown:
-                    break
-                tr = ctx.prepare_turn(
-                    turn_id=turn_id,
-                    current_input_content=self._turn_input_content,
-                    tokenizer_manager=self.tokenizer_manager,
-                )
-                is_warmup = turn_id <= self.config.slo_step_warmup_turns
-                if tr["context_overflow"]:
-                    records.append({"user_id": uid, "turn_id": turn_id, "success": False,
-                                     "is_warmup": is_warmup, "error_type": "context_overflow"})
-                    continue
-                body = self._api_plugin.build_request(tr["messages"])
-                if body is None:
-                    records.append({"user_id": uid, "turn_id": turn_id, "success": False,
-                                     "is_warmup": is_warmup, "error_type": "build_request_failed"})
-                    continue
-                wall_start = time.monotonic()
-                bd = await self._http_client.post(body)
-                wall_end = time.monotonic()
-                if bd.success:
-                    bd.finalize(self._api_plugin)
-                rec = self._build_turn_record(
-                    uid, turn_id, bd, tr["context_tokens"],
-                    tr["compaction_triggered"], wall_start, wall_end,
-                )
-                rec["is_warmup"] = is_warmup
-                records.append(rec)
-
-        tasks = [asyncio.create_task(_one(uid)) for uid in range(n_users)]
-        timed_out = False
-        try:
-            await asyncio.wait_for(
-                asyncio.gather(*tasks, return_exceptions=True),
-                timeout=self.config.slo_step_timeout_s,
-            )
-        except asyncio.TimeoutError:
-            timed_out = True
-            logger.warning("  Step N=%d timed out after %ds", n_users, self.config.slo_step_timeout_s)
-            for t in tasks:
-                if not t.done():
-                    t.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-        # Stats over measured (non-warmup) turns.
-        measured = [r for r in records if not r.get("is_warmup")]
-        success = [r for r in measured if r.get("success")]
-        metric_lists = {
-            "ttft": [r["ttft_ms"] for r in success if r.get("ttft_ms") is not None],
-            "tpot": [r["tpot_ms"] for r in success if r.get("tpot_ms") is not None],
-            "e2e": [r["e2e_latency_ms"] for r in success if r.get("e2e_latency_ms") is not None],
-        }
-        p = self.config.slo_percentile
-        p_ttft = _percentile(metric_lists["ttft"], p) if metric_lists["ttft"] else None
-        p_tpot = _percentile(metric_lists["tpot"], p) if metric_lists["tpot"] else None
-        err_rate = (len(measured) - len(success)) / len(measured) if measured else 1.0
-
-        verdict = self._slo_verdict(metric_lists, err_rate, timed_out)
-        slo_met = verdict["met"]
-
-        label = "OK" if slo_met else ("TIMEOUT" if timed_out else "FAIL")
-        detail = ", ".join(
-            f"{lbl}={v:.1f}ms" if v is not None else f"{lbl}=N/A"
-            for lbl, v in verdict["values"].items()
-        ) or "no constraints"
-        logger.info("  N=%d: %s, err=%.1f%% -> %s", n_users, detail, err_rate * 100, label)
-        return {
-            "n_users": n_users,
-            "p_ttft_ms": p_ttft,
-            "p_tpot_ms": p_tpot,
-            "metrics": {k: _percentiles(v) for k, v in metric_lists.items() if v},
-            "constraint_values": verdict["values"],
-            "error_rate": err_rate,
-            "success_count": len(success),
-            "total_count": len(measured),
-            "timed_out": timed_out,
-            "slo_met": slo_met,
-        }
-
-    async def _finalize_slo(self, steps: List[Dict], max_users: int, bench_time_s: float, setup_time_s: float):
-        """Save + print the SLO capacity curve and the max sustained users."""
-        if self._http_client:
-            await self._http_client.client.close()
-
-        constraints = self.config.effective_slo_constraints()
-        summary = {
-            "mode": "slo",
-            "slo": self._slo_label(),
-            "slo_constraints": [
-                {"metric": c.metric, "agg": c.agg, "op": c.op,
-                 "value_ms": c.value_ms, "label": c.label}
-                for c in constraints
-            ],
-            "slo_ttft_ms": self.config.slo_ttft_ms,
-            "slo_tpot_ms": self.config.slo_tpot_ms,
-            "slo_percentile": self.config.slo_percentile,
-            "max_sustained_users": max_users,
-            "bench_time_s": round(bench_time_s, 3),
-            "steps_tested": len(steps),
-        }
-        self._slo_max_users = max_users  # for CI exit-code evaluation
-        result = {
-            "config": self.config.to_dict(),
-            "summary": summary,
-            "capacity_curve": steps,
-            "timing": {"setup_time_s": round(setup_time_s, 3), "bench_time_s": round(bench_time_s, 3)},
-        }
-        import os
-        out_dir = os.path.dirname(self.config.output)
-        if out_dir and not os.path.exists(out_dir):
-            os.makedirs(out_dir, exist_ok=True)
-        with open(self.config.output, "w", encoding="utf-8") as f:
-            json.dump(result, f, indent=2, ensure_ascii=False, default=str)
-        self._append_history(result, setup_time_s, bench_time_s)
-        self._generate_markdown_report(result)
-
-        # ── Capacity curve table ──
-        print("\n" + "=" * 70, flush=True)
-        print("EchoBench - SLO Capacity Sweep Complete", flush=True)
-        print("=" * 70, flush=True)
-        t = PrettyTable()
-        t.field_names = ["Users"] + [c.column for c in constraints] + ["Error", "Succ", "SLO"]
-        t.align = "r"
-        t.align["SLO"] = "c"
-        for s in steps:
-            row = [s["n_users"]]
-            for c in constraints:
-                v = (s.get("constraint_values") or {}).get(c.label)
-                row.append(f"{v:.1f}ms" if v is not None else "N/A")
-            row += [
-                f"{s['error_rate']*100:.1f}%", str(s["success_count"]),
-                "✓" if s["slo_met"] else "✗",
-            ]
-            t.add_row(row)
-        print("\n  Capacity Curve", flush=True)
-        print(t)
-        print(f"\n  SLO: {self._slo_label()}", flush=True)
-        print(f"  Max sustained users: {max_users}", flush=True)
-        print("=" * 70, flush=True)
-        logger.info("Results saved to: %s", self.config.output)
-
-
     async def _finalize_hitrate(self, prefix_len: int, target: float, bench_time_s: float, setup_time_s: float):
         """Save results + print the hit-rate summary (measured vs target)."""
         if self.system_poller:
@@ -1055,297 +716,6 @@ class BenchmarkRunner:
             else:
                 perf.add_row([name] + ["N/A"] * 9)
         print("\n  Performance Results", flush=True)
-        print(perf)
-        print("=" * 70, flush=True)
-
-    # ────────────────────────── Agent mode ──────────────────────────
-
-    async def _run_agent(self):
-        """Real agent-at-work perf: N coding tasks run concurrently as real
-        agents (tool-calling, multi-turn). Measures per-turn TTFT/TPOT/tokens,
-        per-task wall time, and the real prefix-cache hit rate from /metrics."""
-        import os
-        import tempfile
-
-        from echobench.agent import Agent, AgentClient
-        from echobench.agent_tasks import (
-            PRESET_TASKS,
-            build_task_instances,
-            load_tasks_from_file,
-            materialize_workspace,
-        )
-        from echobench.logging_setup import quiet_third_party
-
-        quiet_third_party(self.config.verbose)
-        # Preflight (reuse the hitrate-style probe via a quick AgentClient call).
-        # The agent mode uses the openai SDK directly (needs tool-calling support
-        # that EvalScope's perf client doesn't provide), so we don't build the
-        # EvalScope client here.
-        logger.info("Agent mode: %d concurrent tasks, max %d steps/task, model=%s",
-                    self.config.agent_tasks, self.config.agent_max_steps, self.config.model)
-
-        # 1. Build the task bank (custom file or presets) + instances.
-        if self.config.agent_task_file:
-            base_tasks = load_tasks_from_file(self.config.agent_task_file)
-        else:
-            base_tasks = list(PRESET_TASKS)
-        tasks = build_task_instances(base_tasks, self.config.agent_tasks)
-
-        # 2. Materialize per-task workspaces.
-        workdir = self.config.agent_workdir or tempfile.mkdtemp(prefix="echobench_agent_")
-        os.makedirs(workdir, exist_ok=True)
-        task_dirs = []
-        for t in tasks:
-            wd = materialize_workspace(t, workdir)
-            task_dirs.append((t, wd))
-        logger.info("Materialized %d task workspaces under %s", len(task_dirs), workdir)
-
-        # 3. Start metrics snapshot (for prefix-cache hit rate during agent work).
-        if self.config.metrics_endpoint:
-            self.system_poller = SystemMetricsPoller(
-                endpoint=self.config.metrics_endpoint,
-                interval=self.config.metrics_interval,
-                backend=self.config.backend,
-            )
-            if self.config.metrics_samples:
-                await self.system_poller.start()
-            self._metrics_start = await self.system_poller.snapshot()
-            logger.info("Metrics start: %s", self._snapshot_summary(self._metrics_start))
-        if self.config.reset_cache:
-            await self._reset_prefix_caches()
-
-        setup_time = time.monotonic() - self._setup_start_time
-        logger.info("Setup complete in %.2fs — starting agent run", setup_time)
-        self._bench_start_time = time.monotonic()
-
-        # 4. Run all agents concurrently.
-        client = AgentClient(
-            endpoint=self.config.endpoint, model=self.config.model,
-            api_key=self.config.api_key, timeout=self.config.request_timeout,
-            max_tokens=self.config.agent_max_tokens,
-        )
-        sem = asyncio.Semaphore(self.config.agent_tasks)
-
-        async def _run_one(task, wd):
-            async with sem:
-                from echobench.agent import AgentTools
-                toolbox = AgentTools(wd, shell_timeout=self.config.agent_shell_timeout)
-                agent = Agent(client, toolbox, max_steps=self.config.agent_max_steps)
-                logger.info("  Task %d: starting (%d steps max)", task.id, task.max_steps)
-                return await agent.run(task.id, task.prompt)
-
-        results = await asyncio.gather(
-            *[_run_one(t, wd) for t, wd in task_dirs],
-            return_exceptions=True,
-        )
-
-        # Normalize exceptions into failed run results.
-        self._agent_results = []
-        for r in results:
-            if isinstance(r, Exception):
-                logger.error("Agent task failed: %s", r)
-                self._agent_results.append({
-                    "task_id": -1, "error": str(r),
-                    "steps": 0, "finished": False,
-                    "total_wall_s": 0.0, "total_input_tokens": 0,
-                    "total_output_tokens": 0, "turns": [],
-                })
-            else:
-                self._agent_results.append(self._agent_result_to_dict(r))
-
-        # 5. End metrics snapshot.
-        if self.system_poller and self.config.metrics_endpoint:
-            self._metrics_end = await self.system_poller.snapshot()
-            logger.info("Metrics end: %s", self._snapshot_summary(self._metrics_end))
-        if self.system_poller:
-            self._prefix_cache_delta = self.system_poller.compute_prefix_cache_delta(
-                self._metrics_start, self._metrics_end
-            )
-
-        bench_time_s = time.monotonic() - self._bench_start_time
-        # 6. Cleanup + finalize.
-        try:
-            await client._get().close()  # type: ignore
-        except Exception:
-            pass
-        if self.system_poller:
-            await self.system_poller.stop()
-        await self._finalize_agent(bench_time_s, setup_time)
-
-    @staticmethod
-    def _agent_result_to_dict(r) -> dict:
-        return {
-            "task_id": r.task_id,
-            "steps": r.steps,
-            "finished": r.finished,
-            "total_wall_s": round(r.total_wall_s, 3),
-            "total_input_tokens": r.total_input_tokens,
-            "total_output_tokens": r.total_output_tokens,
-            "turns": [
-                {"turn": t.turn, "ttft_ms": t.ttft_ms, "e2e_ms": round(t.e2e_ms, 3),
-                 "input_tokens": t.input_tokens, "output_tokens": t.output_tokens,
-                 "tool_calls": t.tool_calls, "tool_time_ms": round(t.tool_time_ms, 3),
-                 "finish_reason": t.finish_reason,
-                 "ttft_thinking_ms": t.ttft_thinking_ms,
-                 "ttft_visible_ms": t.ttft_visible_ms,
-                 "thinking_tokens": t.thinking_tokens,
-                 "thinking_overhead_ms": round(t.thinking_overhead_ms, 3)}
-                for t in r.turns
-            ],
-        }
-
-    async def _finalize_agent(self, bench_time_s: float, setup_time_s: float):
-        """Save + print the agent perf summary."""
-        results = self._agent_results
-        ok = [r for r in results if not r.get("error")]
-        all_turns = [t for r in ok for t in r["turns"]]
-        success_turns = [t for t in all_turns if t.get("ttft_ms") is not None]
-        total_in = sum(r["total_input_tokens"] for r in ok)
-        total_out = sum(r["total_output_tokens"] for r in ok)
-        measured = None
-        if self._prefix_cache_delta:
-            measured = self._prefix_cache_delta.get("prefix_cache_token_hit_rate")
-
-        summary = {
-            "mode": "agent",
-            "tasks_run": len(results),
-            "tasks_finished": sum(1 for r in ok if r["finished"]),
-            "total_steps": sum(r["steps"] for r in ok),
-            "total_input_tokens": total_in,
-            "total_output_tokens": total_out,
-            "bench_time_s": round(bench_time_s, 3),
-            "task_throughput": len(ok) / bench_time_s if bench_time_s > 0 else 0,
-            "measured_prefix_cache_hit_rate": measured,
-        }
-        for key, src in (("ttft", "ttft_ms"), ("e2e_latency", "e2e_ms"), ("tpot", None)):
-            if src:
-                vals = [t[src] for t in success_turns if t.get(src) is not None]
-            else:
-                # tpot = (e2e - ttft) / max(output_tokens - 1, 1) per turn, in ms
-                vals = []
-                for t in success_turns:
-                    ot = t.get("output_tokens") or 0
-                    if t.get("e2e_ms") and t.get("ttft_ms") and ot > 1:
-                        vals.append((t["e2e_ms"] - t["ttft_ms"]) / (ot - 1))
-            if vals:
-                summary[key] = _percentiles(vals)
-
-        # Reasoning / thinking token analysis (DeepSeek R1, o3, etc.).
-        thinking_turns = [t for r in ok for t in r["turns"] if t.get("thinking_tokens")]
-        if thinking_turns:
-            summary["has_thinking"] = True
-            summary["total_thinking_tokens"] = sum(t["thinking_tokens"] for t in thinking_turns)
-            summary["thinking_turns"] = len(thinking_turns)
-            thinking_overhead = [t["thinking_overhead_ms"] for t in thinking_turns if t.get("thinking_overhead_ms")]
-            if thinking_overhead:
-                summary["thinking_overhead_ms"] = _percentiles(thinking_overhead)
-            ttft_thinking = [t["ttft_thinking_ms"] for t in thinking_turns if t.get("ttft_thinking_ms") is not None]
-            if ttft_thinking:
-                summary["ttft_thinking_ms"] = _percentiles(ttft_thinking)
-
-        result = {
-            "config": self.config.to_dict(),
-            "summary": summary,
-            "tasks": results,
-            "timing": {"setup_time_s": round(setup_time_s, 3), "bench_time_s": round(bench_time_s, 3)},
-        }
-        if self._prefix_cache_delta:
-            summary["prefix_cache"] = self._prefix_cache_delta
-        import os
-        out_dir = os.path.dirname(self.config.output)
-        if out_dir and not os.path.exists(out_dir):
-            os.makedirs(out_dir, exist_ok=True)
-        with open(self.config.output, "w", encoding="utf-8") as f:
-            json.dump(result, f, indent=2, ensure_ascii=False, default=str)
-        self._append_history(result, setup_time_s, bench_time_s)
-        self._generate_markdown_report(result)
-        self._print_agent_summary(summary, bench_time_s, setup_time_s, measured)
-
-    def _print_agent_summary(self, summary, bench_time_s, setup_time_s, measured):
-        results = self._agent_results
-        ok = [r for r in results if not r.get("error")]
-        print("\n" + "=" * 70, flush=True)
-        print("EchoBench - Agent-at-Work Perf Complete", flush=True)
-        print("=" * 70, flush=True)
-
-        ct = PrettyTable()
-        ct.field_names = ["Metric", "Value"]
-        ct.align["Metric"] = "l"
-        ct.align["Value"] = "r"
-        ct.add_row(["Setup Time", f"{setup_time_s:.2f} s"])
-        ct.add_row(["Duration", f"{bench_time_s:.2f} s"])
-        ct.add_row(["Tasks Run", str(len(results))])
-        ct.add_row(["Tasks Finished (model said done)", str(summary["tasks_finished"])])
-        ct.add_row(["Total Agent Steps", str(summary["total_steps"])])
-        ct.add_row(["Concurrent Tasks", str(self.config.agent_tasks)])
-        ct.add_row(["Max Steps/Task", str(self.config.agent_max_steps)])
-        ct.add_row(["Total Input Tokens", f"{summary['total_input_tokens']:,}"])
-        ct.add_row(["Total Output Tokens", f"{summary['total_output_tokens']:,}"])
-        ct.add_row(["Task Throughput", f"{summary['task_throughput']:.4f} tasks/s"])
-        ct.add_row(["Output Token Throughput",
-                    f"{summary['total_output_tokens'] / bench_time_s:.2f} tok/s" if bench_time_s > 0 else "N/A"])
-        # Reasoning token analysis (if the model produces thinking tokens).
-        if summary.get("has_thinking"):
-            ct.add_row(["Thinking Tokens (total)", f"{summary['total_thinking_tokens']:,}"])
-            ct.add_row(["Thinking Turns", str(summary["thinking_turns"])])
-            oh = summary.get("thinking_overhead_ms", {})
-            if oh:
-                ct.add_row(["Thinking Overhead P50", f"{oh.get('P50', 0):.1f} ms"])
-                ct.add_row(["Thinking Overhead P99", f"{oh.get('P99', 0):.1f} ms"])
-            tt = summary.get("ttft_thinking_ms", {})
-            if tt:
-                ct.add_row(["TTFT (thinking) P50", f"{tt.get('P50', 0):.1f} ms"])
-        if measured is not None:
-            ct.add_row(["MEASURED Prefix Cache Hit Rate", f"{measured * 100:.2f}%"])
-        elif self._prefix_cache_delta and self._prefix_cache_delta.get("prefix_cache_counter_reset"):
-            ct.add_row(["MEASURED Prefix Cache Hit Rate", "N/A (counter reset)"])
-        print("\n  Agent Perf Results", flush=True)
-        print(ct)
-
-        # per-task table
-        ut = PrettyTable()
-        ut.field_names = ["Task", "Steps", "Finished", "Wall (s)", "In Tok", "Out Tok"]
-        ut.align = "r"
-        ut.align["Task"] = "l"
-        for r in results:
-            err = r.get("error")
-            ut.add_row([
-                f"task {r.get('task_id', -1)}" if r.get("task_id", -1) >= 0 else "error",
-                str(r.get("steps", 0)),
-                "yes" if r.get("finished") else ("ERR" if err else "no"),
-                f"{r.get('total_wall_s', 0):.2f}",
-                f"{r.get('total_input_tokens', 0):,}",
-                f"{r.get('total_output_tokens', 0):,}",
-            ])
-            if err:
-                ut.add_row(["", "", "", f"err: {err[:60]}", "", ""])
-        print("\n  Per-Task Results", flush=True)
-        print(ut)
-
-        # turn-level percentiles
-        all_turns = [t for r in ok for t in r["turns"]]
-        success_turns = [t for t in all_turns if t.get("ttft_ms") is not None]
-        perf = PrettyTable()
-        perf.field_names = ["Metric", "Avg", "Min", "P25", "P50", "P75", "P90", "P99", "Max", "N"]
-        perf.align["Metric"] = "l"
-        perf.align = "r"
-        ttft_vals = [t["ttft_ms"] for t in success_turns if t.get("ttft_ms") is not None]
-        e2e_vals = [t["e2e_ms"] for t in success_turns if t.get("e2e_ms") is not None]
-        for name, pct in (("TTFT", _percentiles(ttft_vals)), ("E2E Latency", _percentiles(e2e_vals))):
-            if pct:
-                row = [name]
-                for key in ("avg", "min", "P25", "P50", "P75", "P90", "P99", "max", "N"):
-                    v = pct.get(key)
-                    if key == "N":
-                        row.append(str(int(v)))
-                    elif v is not None:
-                        row.append(_fmt_val(v, "ms", 2))
-                    else:
-                        row.append("N/A")
-                perf.add_row(row)
-            else:
-                perf.add_row([name] + ["N/A"] * 9)
-        print("\n  Per-Turn Latency (ms)", flush=True)
         print(perf)
         print("=" * 70, flush=True)
 
@@ -1758,18 +1128,11 @@ class BenchmarkRunner:
 
     def _has_all_failures(self) -> bool:
         """Return True if every turn/request failed (for CI exit code 2)."""
-        # SLO mode: no per-turn records; judge by the capacity sweep outcome.
-        if self.config.mode == "slo":
-            return getattr(self, "_slo_max_users", 0) <= 0
-        if not self._turn_records and not getattr(self, "_hitrate_records", None) \
-           and not getattr(self, "_agent_results", None):
+        if not self._turn_records and not getattr(self, "_hitrate_records", None):
             return True
         records = self._turn_records or getattr(self, "_hitrate_records", []) or []
-        agent = getattr(self, "_agent_results", [])
         if records:
             return all(not r.get("success", False) for r in records)
-        if agent:
-            return all(bool(r.get("error")) for r in agent)
         return True
 
     def _generate_markdown_report(self, result: dict):

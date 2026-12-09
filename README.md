@@ -4,7 +4,7 @@
 
 Performance benchmarking tool for LLM serving backends (vLLM / SGLang / MindIE / vllm-ascend) under **real agent workloads** — multi-turn, long-context, prefix-cache-heavy traffic.
 
-📖 [中文文档](README_CN.md) · Full parameter reference (every mode, every context profile, all 73 parameters): `echobench --help`
+📖 [中文文档](README_CN.md) · Full parameter reference (every mode, every context profile, all 60 parameters): `echobench --help`
 
 Built on [EvalScope](https://github.com/modelscope/evalscope)'s perf infrastructure, EchoBench measures how an inference stack behaves when actual coding agents hammer it: growing contexts, shared prefixes between turns, tool calls, and concurrent sessions.
 
@@ -12,14 +12,12 @@ EchoBench is based on [ClawPerf](https://github.com/ucm-system/ClawPerf) (Apache
 
 ## Features
 
-**Seven benchmark modes, one CLI:**
+**Five benchmark modes, one CLI:**
 
 | Mode | What it does |
 |------|--------------|
 | `scenario` (default) | Multi-turn long-context workload: N users maintain independent growing conversations (system prefix + user prefix + history + current input), with append-mode compaction. The core agentic-load simulator. |
 | `hitrate` | Controlled prefix-cache hit-rate test: prompts with a known `[shared prefix][boundary][unique suffix]` split, prefill, then **target vs measured** hit rate from the server's Prometheus counters. |
-| `slo` | SLO-driven capacity sweep: ramps concurrency geometrically, then binary-refines the **max users** meeting your targets — any mix of `ttft`/`tpot`/`e2e` × `avg`/`P50`/`P90`/`P99`/`max` constraints. |
-| `agent` | Real coding agent at work: the model actually calls tools (read/write files, run shell) via OpenAI function-calling across growing context. |
 | `trace` | KV-cache hit-rate analysis + real replay from a trace file: simulates a block-level prefix cache (LRU/FIFO eviction, budget sweep) and, when the trace carries messages, replays real requests against the endpoint. |
 | `record` | Recording proxy: sits between a real agent (Claude Code, etc.) and the LLM endpoint, captures every request/response round-trip as JSONL. |
 | `replay` | Replays a recorded JSONL against any endpoint with live-history mode (feeds real responses forward so KV-cache prefixes stay aligned). |
@@ -46,53 +44,8 @@ Each mode answers a different question:
 |------|------|
 | `scenario` | growing conversations under load |
 | `hitrate` | is the prefix cache actually working? |
-| `slo` | capacity under a latency budget |
-| `agent` | real tool-calling work |
 | `trace` | your own traffic as the workload |
 | `record` & `replay` | capture once, replay anywhere |
-
-A real SLO sweep on a **vLLM-Ascend 910B3** (Qwen3-0.6B, 32K window) — sample output of
-`echobench report <run>.json --print`:
-
-```
-Report saved to: D:\Project\EchoBench\results_e2e\slo.md
-# EchoBench Benchmark Report
-| Field | Value |
-| Model | `qwen3` |
-| Endpoint | `http://110.138.0.3:9155/v1` |
-| Backend | vllm |
-| Mode | `slo` |
-| SLO | ttft.p99<=1500ms, tpot.avg<=30ms, e2e.max<=20000ms |
-| Max Users | 5 |
-| Setup Time | 34.69s |
-| Bench Time | 394.06s |
-## Verdict: ✅ GOOD
-- **Max sustained users:** 5
-## Key Findings
-- Max sustained users meeting SLO: 5
-- SLO criteria: ttft.p99<=1500ms, tpot.avg<=30ms, e2e.max<=20000ms
-## Summary
-| Users | ttft.p99 | tpot.avg | e2e.max | Error | SLO |
-| 1 | 228ms | 9ms | 8888ms | 0.0% | ✅ |
-| 2 | 259ms | 9ms | 9090ms | 0.0% | ✅ |
-| 4 | 624ms | 15ms | 15.5s | 0.0% | ✅ |
-| 5 | 768ms | 15ms | 16.0s | 0.0% | ✅ |
-| 6 | 945ms | 21ms | 22.4s | 0.0% | ❌ |
-| 8 | 822ms | 25ms | 26.6s | 0.0% | ❌ |
-## Methodology
-<details>
-<summary>Click to expand</summary>
-- **TTFT** (Time to First Token): wall time from request send to first content chunk on the wire.
-- **TPOT** (Time Per Output Token): decode time / output tokens, excluding prefill.
-- **ITL** (Inter-Token Latency): gap between consecutive output chunks.
-- **Prefix cache hit rate**: token-level, read from the backend's Prometheus counters (start/end delta). Not
-  request-level.
-- **Verdict thresholds**: TTFT GOOD ≤3s / OK ≤10s; throughput GOOD ≥30 tok/s / OK ≥15 tok/s.
-- **Compaction**: when context exceeds ``max_context_tokens``, history is cleared and the user prefix is incremented.
-- **Decode throughput** isolates generation speed from prefill (excludes TTFT).
-- **Wall-clock per-user throughput** uses real start/end timestamps, not summed per-request latencies.
-</details>
-```
 
 ## Installation
 
@@ -101,8 +54,7 @@ From source (not published to PyPI):
 ```bash
 git clone https://github.com/HGinkgo/EchoBench.git
 cd EchoBench
-pip install -e .                          # core (scenario / hitrate / slo / trace)
-pip install -e ".[agent]"                 # + real agent mode (openai SDK)
+pip install -e .                          # core (scenario / hitrate / trace)
 pip install -e ".[record]"                # + recording proxy (fastapi/uvicorn)
 pip install -e ".[mock-server]"           # + mock LLM server
 pip install -e ".[dev]"                   # + development tools
@@ -110,7 +62,7 @@ pip install -e ".[dev]"                   # + development tools
 
 Notes:
 - **Windows**: works out of the box — EchoBench forces UTF-8 console I/O so help text and reports (✓/✅/█) never crash on GBK code pages, and JSONL readers accept UTF-8 BOM files.
-- **No GPU / CI**: `echobench-mock-server` provides a full fake endpoint (trie prefix cache + `/metrics`) — every mode except `agent`/`trace`-replay runs against it; hit-rate targets are verified end-to-end.
+- **No GPU / CI**: `echobench-mock-server` provides a full fake endpoint (trie prefix cache + `/metrics`) — every mode except `trace`-replay runs against it; hit-rate targets are verified end-to-end.
 
 ### Container image
 
@@ -175,76 +127,6 @@ echobench --mode hitrate \
 The summary prints **TARGET vs MEASURED** hit rate (measured from the backend's token counters — `vllm:prefix_cache_hits_total`/`queries_total` or `sglang:cached_tokens_total`/`prompt_tokens_total` — as start/end deltas) plus a per-engine breakdown.
 
 `--hit-rate 0` (or `--prefix-len 0`) builds a **cold-cache baseline**: no shared prefix, no prefill phase, every request unique.
-
-### slo — max concurrency under SLO
-
-Constraints are freely composable: any latency metric (`ttft` / `tpot` / `e2e`) × any aggregate (`avg`, `min`, `max`, `p25`, `p50`, `p75`, `p90`, `p95`, `p99`, `p99.9`, …) × any operator (`<=`, `<`, `>=`, `>`), in milliseconds. Repeat `--slo` to combine — all constraints AND together.
-
-> **Shell safety.** `<` and `>` are redirection operators in bash/zsh, so `--slo ttft.p99<=500` **unquoted** makes the shell eat the operator and try to read a file named `=500` (`bash: =500: No such file or directory` — EchoBench never even starts). Either quote the spec, or use the separator form, which needs no quoting at all:
-
-```bash
-# Shell-safe: ':' or '=' means '<='
-echobench --mode slo \
-  --endpoint http://localhost:8000/v1 --model Qwen3-32B \
-  --tokenizer /mnt/model/Qwen3-32B \
-  --slo ttft.p99:500 --slo tpot.avg:30 --slo e2e.max:30000 \
-  --slo-min-users 1 --slo-max-users 200 \
-  --slo-step-strategy geometric \
-  --output results_slo.json
-
-# Equivalent — quoted symbolic operators (or one quoted, comma-separated value)
-echobench --mode slo ... \
-  --slo 'ttft.p99<=500' --slo 'tpot.avg<=30' --slo 'e2e.max<=30000'
-echobench --mode slo ... --slo 'ttft.p99<=500,tpot.avg<=30,e2e.max<=30000'
-```
-
-| Written as | Means | Notes |
-|------------|-------|-------|
-| `ttft.p99:500` / `ttft.p99=500` | `ttft.p99 <= 500` | shell-safe, no quotes needed |
-| `ttft.p99<=500` | `ttft.p99 <= 500` | quote it in a shell |
-| `ttft.p99:le:500` / `ttft.p99 le 500` | `ttft.p99 <= 500` | word operators: `le lt ge gt` |
-| `ttft.p99:ge:500` | `ttft.p99 >= 500` | the only shell-safe way to say `>=` |
-| `ttft.p99<=500ms` | same, unit optional | |
-
-If the shell still eats the operator, EchoBench detects the leftover bare metric and tells you exactly what happened instead of failing on an unrelated file:
-
-```
-[EchoBench] configuration error: invalid SLO constraint 'ttft.p99': no operator or threshold
-found after the metric. If you wrote --slo ttft.p99<=1500 without quotes, your shell consumed
-'<' as a redirection ... quote it (--slo 'ttft.p99<=1500') or use --slo ttft.p99:1500.
-```
-
-Legacy shorthand is still supported (and converted to `ttft.p99<=X` style internally):
-
-```bash
-echobench --mode slo ... --slo-ttft-ms 500 --slo-tpot-ms 30 --slo-percentile 0.99
-```
-
-Output: a capacity curve (one column per constraint, users × values × SLO verdict) and the max sustained users. Example against a real vLLM-Ascend endpoint:
-
-```
-| Users | ttft.p99 | tpot.avg |   e2e.max | Error | SLO |
-|     1 |  228.2ms |    8.6ms |  8887.7ms |  0.0% |  ✓  |
-|     4 |  624.2ms |   14.7ms | 15471.1ms |  0.0% |  ✓  |
-|     6 |  945.1ms |   20.9ms | 22360.6ms |  0.0% |  ✗  |
-SLO: ttft.p99<=1500ms, tpot.avg<=30ms, e2e.max<=20000ms
-Max sustained users: 5
-```
-
-### agent — real coding agent
-
-Requires the backend to support tool calling (e.g. `vllm serve ... --enable-auto-tool-choice --tool-call-parser qwen3_xml`).
-
-```bash
-echobench --mode agent \
-  --endpoint http://localhost:8000/v1 --model Qwen3-32B \
-  --tokenizer /mnt/model/Qwen3-32B \
-  --agent-tasks 10 \
-  --agent-max-steps 12 --agent-max-tokens 512 \
-  --metrics-endpoint http://localhost:8000/metrics --backend vllm
-```
-
-Custom tasks via `--agent-task-file` (one `{"prompt", "workspace": {"path":"content"}, "max_steps"}` per line).
 
 ### trace — KV-cache analysis + real replay
 
@@ -395,7 +277,7 @@ echobench --mode scenario --system-prefix-tokens 28000 \
 
 `--model-context-length` skips profiles whose base context cannot fit the model window (and clamps trace-replay `max_tokens` to what remains).
 
-📖 Full parameter reference — every mode, every profile and all 73 parameters: `echobench --help`.
+📖 Full parameter reference — every mode, every profile and all 60 parameters: `echobench --help`.
 
 ### Key options by mode
 
@@ -405,8 +287,6 @@ echobench --mode scenario --system-prefix-tokens 28000 \
 | Reliability | `--no-preflight` (skip the pre-flight probe), `--preflight-retries N` (default 3) |
 | scenario | `--num-users --user-arrival --context-profile` or raw `--system-prefix-tokens/--user-prefix-tokens/--input-tokens-per-turn`, `--max-turns --max-context-tokens --compaction-prefix-increment --suite --max-consecutive-failures` |
 | hitrate | `--num-requests --input-len --output-len --hit-rate` or `--prefix-len`, `--prefix-num --prefill/--no-prefill --seed` |
-| slo | `--slo <metric>.<agg><sep><ms>` (repeatable; ttft/tpot/e2e × avg/min/max/p25…p99.9; `<sep>` = `:`/`=`/`<=`/`<`/`>=`/`>`/`le`/`lt`/`ge`/`gt`), or legacy `--slo-ttft-ms/--slo-tpot-ms --slo-percentile`; `--slo-error-rate --slo-min-users --slo-max-users --slo-step-*` |
-| agent | `--agent-tasks --agent-task-file --agent-max-steps --agent-max-tokens --agent-shell-timeout --agent-workdir` |
 | record | `--upstream-endpoint --proxy-port --recording --upstream-api` |
 | replay | `--recording --history-mode live\|verbatim --replay-schedule asap\|recorded --default-max-tokens` |
 | trace | `--trace-file --cache-budget-tokens/--cache-budget-gb --eviction-policy --trace-block-size --budget-sweep --trace-users --kv-bytes-per-token --model-context-length` |
@@ -434,7 +314,7 @@ echobench --mode hitrate --endpoint http://localhost:8000/v1 --model Qwen3-32B \
   --request-rate 2
 ```
 
-When `--request-rate` is set, `--concurrency` is ignored (true open-loop) and the summary reports the target vs achieved rate plus release skew, e.g. `Release Skew avg/max 1.2 / 8.4 ms`. Applies to `hitrate`, `replay` and `trace` real replay; `scenario`/`slo`/`agent` stay closed-loop multi-turn (that is the agent workload model — an agent fires its next request as soon as the previous one returns).
+When `--request-rate` is set, `--concurrency` is ignored (true open-loop) and the summary reports the target vs achieved rate plus release skew, e.g. `Release Skew avg/max 1.2 / 8.4 ms`. Applies to `hitrate`, `replay` and `trace` real replay; `scenario` stays closed-loop multi-turn (an agent fires its next request as soon as the previous one returns).
 
 ### Multi-instance & PD-disaggregated metrics
 
@@ -455,16 +335,9 @@ echobench --mode scenario \
 |            TOTAL  |       81,714 |     54,272 |   66.42% |
 ```
 
-`--metrics-endpoint` is repeatable and also accepts comma-separated lists and `label=url` (default label: host:port). `--reset-cache` (and SLO's per-step reset) hits every instance's reset endpoint. In a PD deployment the prefill instance usually carries the prefix-cache hits — this table shows exactly where reuse happens.
+`--metrics-endpoint` is repeatable and also accepts comma-separated lists and `label=url` (default label: host:port). `--reset-cache` hits every instance's reset endpoint. In a PD deployment the prefill instance usually carries the prefix-cache hits — this table shows exactly where reuse happens.
 
 ## Troubleshooting
-
-### `--slo` and other flags
-
-| Symptom | Cause | Fix |
-|---------|-------|-----|
-| `bash: =10000: No such file or directory` | unquoted `<`/`>` in `--slo ttft.p99<=10000` — bash reads it as a redirection | `--slo ttft.p99:10000` (shell-safe) or `--slo 'ttft.p99<=10000'` |
-| `invalid SLO constraint 'ttft.p99': no operator or threshold found` | the shell already ate the operator; EchoBench only received the bare metric | same as above |
 
 ### Tokenizer
 
@@ -531,7 +404,7 @@ tail -n1 echobench_history.jsonl | jq '.summary.prefix_cache_token_hit_rate'
 | `cli.py` | Argparse entry point; mode dispatch; subcommands (report/compare/trace-convert); exit codes |
 | `config.py` | `BenchmarkConfig` dataclass; layered config (CLI > env > YAML); validation |
 | `context_profiles.py` | Named context profiles + suites |
-| `runner.py` | `BenchmarkRunner`: scenario/hitrate/slo/agent orchestration, results finalization |
+| `runner.py` | `BenchmarkRunner`: scenario/hitrate orchestration, results finalization |
 | `context.py` | `UserContext`: context assembly + compaction with infinite-loop guard |
 | `scheduler.py` | Burst/steady/Poisson user arrival generators |
 | `player.py` | `ReplayPlayer`: streaming replay engine (live/verbatim, session-aware concurrency) |
@@ -539,8 +412,6 @@ tail -n1 echobench_history.jsonl | jq '.summary.prefix_cache_token_hit_rate'
 | `trace_converter.py` | External trace conversion (Claude Code / ShareGPT / OpenAI) |
 | `recorder.py` | Recording proxy (FastAPI, Anthropic↔OpenAI translation on the fly) |
 | `translators.py` | Anthropic↔OpenAI message/tool/SSE translation, endpoint normalization |
-| `agent.py` | Real coding-agent loop with tool calls + reasoning-token detection |
-| `agent_tasks.py` | Preset agent task bank + workspace materialization |
 | `system_metrics.py` | Prometheus polling, prefix-cache delta math (HBM+external, per-engine) |
 | `mock_server.py` | Standalone mock LLM server (trie prefix cache, `/metrics`) |
 | `report.py` | Markdown reports, verdicts, comparisons |

@@ -35,10 +35,9 @@ dependencies = [
 
 [project.optional-dependencies]
 mock-server = ["fastapi>=0.100", "uvicorn>=0.20"]
-agent = ["openai>=1.0"]
 record = ["fastapi>=0.100", "uvicorn>=0.20", "httpx>=0.25"]
 replay = ["httpx>=0.25"]
-dev = ["pytest>=7", "pytest-asyncio>=0.21", "ruff>=0.15,<0.16", "openai>=1.0", "pyyaml>=6.0", "fastapi>=0.100", "uvicorn>=0.20", "httpx>=0.25", "pillow>=10"]
+dev = ["pytest>=7", "pytest-asyncio>=0.21", "ruff>=0.15,<0.16", "pyyaml>=6.0", "fastapi>=0.100", "uvicorn>=0.20", "httpx>=0.25", "pillow>=10"]
 
 [project.urls]
 Homepage = "https://github.com/HGinkgo/EchoBench"

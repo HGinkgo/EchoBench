@@ -30,23 +30,6 @@ def _scenario_result(num_users=2, ttft_p50=300.0, thru=45.0):
     }
 
 
-def _slo_result():
-    return {
-        "config": {"model": "t", "endpoint": "http://x", "backend": "vllm"},
-        "summary": {"mode": "slo", "max_sustained_users": 3,
-                    "slo": "TTFT P99<=1500"},
-        "capacity_curve": [
-            {"n_users": 1, "p_ttft_ms": 262.5, "p_tpot_ms": 8.22,
-             "error_rate": 0.0, "slo_met": True},
-            {"n_users": 2, "p_ttft_ms": 241.2, "p_tpot_ms": 8.69,
-             "error_rate": 0.0, "slo_met": True},
-            {"n_users": 4, "p_ttft_ms": 2224.8, "p_tpot_ms": 16.42,
-             "error_rate": 0.0, "slo_met": False},
-        ],
-        "timing": {"setup_time_s": 1.0, "bench_time_s": 30.0},
-    }
-
-
 def _hitrate_result():
     return {
         "config": {"model": "t", "endpoint": "http://x", "backend": "vllm"},
@@ -91,18 +74,6 @@ class TestReportRows:
         verdict_section = md.split("## Key Findings")[0]
         ttft_rows = [line for line in verdict_section.splitlines() if "TTFT" in line]
         assert len(ttft_rows) == 1, f"expected 1 TTFT row, got {ttft_rows}"
-
-    def test_slo_rows_complete(self):
-        """SLO capacity rows keep Error/SLO columns."""
-        from echobench.report import generate_report
-        md = generate_report(_slo_result())
-        rows = [line for line in md.splitlines()
-                if line.startswith("| 1 ") or line.startswith("| 2 ") or line.startswith("| 4 ")]
-        assert rows, "capacity rows missing"
-        for row in rows:
-            cells = [c.strip() for c in row.strip("|").split("|")]
-            assert len(cells) == 5, f"row truncated: {row!r}"
-            assert "0.0%" in cells[3], f"error column missing: {row!r}"
 
     def test_hitrate_real_numbers(self):
         """Hitrate report shows the measured rate and percentiles."""
@@ -211,8 +182,8 @@ class TestConfigLayering:
         assert c.num_requests == 100  # unknown key ignored, defaults intact
 
     def test_env_optional_float_coercion(self, monkeypatch):
-        monkeypatch.setenv("ECHOBENCH_SLO_TTFT_MS", "200")
+        monkeypatch.setenv("ECHOBENCH_HIT_RATE", "0.5")
         from echobench.config import build_config
         c = build_config({})
-        assert c.slo_ttft_ms == 200.0
-        assert isinstance(c.slo_ttft_ms, float)
+        assert c.hit_rate == 0.5
+        assert isinstance(c.hit_rate, float)

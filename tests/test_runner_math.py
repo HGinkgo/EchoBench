@@ -1,8 +1,9 @@
-"""Tests for runner math: percentile interpolation and per-user aggregation."""
+"""Tests for shared stats math: percentile interpolation and aggregation."""
 
 from __future__ import annotations
 
-from echobench.runner import _percentile, _percentiles
+from echobench.stats import percentile as _percentile
+from echobench.stats import percentiles as _percentiles
 
 
 def test_percentile_single_value():
@@ -11,7 +12,8 @@ def test_percentile_single_value():
 
 
 def test_percentile_empty():
-    assert _percentile([], 0.5) == 0.0
+    assert _percentile([], 0.5) is None
+    assert _percentile([], 0.5, empty=0.0) == 0.0
 
 
 def test_percentile_two_values_interpolates_median():

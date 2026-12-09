@@ -11,8 +11,6 @@ from __future__ import annotations
 
 import sys
 
-import pytest
-
 from echobench.cli import build_parser, parse_args
 
 
@@ -55,9 +53,9 @@ def test_no_flag_keeps_defaults(monkeypatch):
 
 def test_long_flag_with_equals_value(monkeypatch):
     cfg = _via_process_argv(
-        monkeypatch, "--mode", "slo", "--slo=ttft.p99:1500", "--num-users=4",
+        monkeypatch, "--mode", "hitrate", "--input-len=2048", "--num-users=4",
     )
-    assert cfg.slo_constraints == ("ttft.p99:1500",)
+    assert cfg.input_len == 2048
     assert cfg.num_users == 4
 
 
@@ -89,16 +87,6 @@ def test_env_var_overrides_boolean_default(monkeypatch):
     assert cfg.preflight is False
 
 
-def test_slo_flag_is_repeatable_and_comma_split(monkeypatch):
-    cfg = _via_process_argv(
-        monkeypatch, "--mode", "slo",
-        "--slo", "ttft.p99:1500,tpot.avg:30", "--slo", "e2e.max:30000",
-    )
-    assert [c.label for c in cfg.effective_slo_constraints()] == [
-        "ttft.p99<=1500ms", "tpot.avg<=30ms", "e2e.max<=30000ms",
-    ]
-
-
 def test_metrics_endpoint_is_repeatable(monkeypatch):
     cfg = _via_process_argv(
         monkeypatch, "--mode", "scenario",
@@ -106,9 +94,3 @@ def test_metrics_endpoint_is_repeatable(monkeypatch):
         "--metrics-endpoint", "http://b:8000/metrics",
     )
     assert len(cfg.metrics_endpoint) == 2
-
-
-def test_malformed_slo_flag_is_a_config_error(monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["echobench", "--mode", "slo", "--slo", "ttft.p99"])
-    with pytest.raises(ValueError, match="shell consumed"):
-        parse_args()
