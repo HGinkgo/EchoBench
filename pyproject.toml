@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "echobench"
 dynamic = ["version"]
-description = "Performance benchmarking tool for LLM Serving backends with multi-turn long-context workloads"
+description = "Record and replay LLM requests and benchmark prefix-cache hit rates"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
