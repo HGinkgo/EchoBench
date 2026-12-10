@@ -41,6 +41,7 @@ class ReplayRequest:
     tools: Optional[List[Dict]] = None
     max_tokens: Optional[int] = None  # None → player's default_max_tokens
     model: str = ""
+    extra_params: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -54,6 +55,7 @@ class ReplayResult:
     output_tokens: Optional[int] = None
     itl_values: List[float] = field(default_factory=list)
     generated_text: str = ""
+    generated_message: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
     status_code: Optional[int] = None
     rate_skew_ms: Optional[float] = None  # open-loop: actual release - scheduled slot
@@ -90,12 +92,18 @@ def extract_request(entry: Dict) -> ReplayRequest:
     # 只读 max_tokens 会退回默认 1024，导致回放输出 token 膨胀
     max_tokens = body.get("max_tokens") or body.get("max_completion_tokens")
     model = body.get("model", "")
+    excluded = {
+        "messages", "model", "tools", "stream", "stream_options",
+        "max_tokens", "max_completion_tokens",
+    }
+    extra_params = {key: value for key, value in body.items() if key not in excluded}
     return ReplayRequest(
         index=entry.get("index", 0),
         messages=messages,
         tools=tools,
         max_tokens=max_tokens,
         model=model,
+        extra_params=extra_params,
     )
 
 
@@ -127,21 +135,28 @@ def extract_new_client_messages(
         # First entry — take the initial system + user message.
         return [m for m in curr_messages if m.get("role") != "assistant"]
 
-    # Find where the previous messages end in the current list.
-    prev_len = len(prev_messages)
-    new_msgs: List[Dict] = []
+    # The recorded request normally starts with the previous request as an
+    # exact prefix, followed by the recorded assistant response and the next
+    # client messages. If an agent omits a history item, resume at the first
+    # differing position so later user/tool messages remain replayable.
+    common_len = 0
+    for previous, current in zip(prev_messages, curr_messages):
+        if previous != current:
+            break
+        common_len += 1
+    return [
+        message for message in curr_messages[common_len:]
+        if message.get("role") != "assistant"
+    ]
 
-    # The current messages should be a superset of the previous ones (plus
-    # the assistant response to the last turn and any new tool/user messages).
-    if len(curr_messages) > prev_len:
-        for m in curr_messages[prev_len:]:
-            role = m.get("role", "")
-            if role == "assistant":
-                # Skip — the live server response replaces this.
-                continue
-            new_msgs.append(m)
 
-    return new_msgs
+def _assistant_message(response: Any) -> Dict[str, Any]:
+    """Normalize a replay response into an assistant history message."""
+    if isinstance(response, dict):
+        message = dict(response)
+        message.setdefault("role", "assistant")
+        return message
+    return {"role": "assistant", "content": response or ""}
 
 
 def build_live_history(
@@ -156,22 +171,20 @@ def build_live_history(
     """
     requests: List[ReplayRequest] = []
     accumulated: List[Dict] = []
-    live_idx = 0
+    recorded_previous: List[Dict] = []
 
     for entry in entries:
         req = extract_request(entry)
-        new_msgs = extract_new_client_messages(accumulated, req.messages)
 
-        # If we have a live response, append it as the assistant turn.
-        if live_idx < len(live_responses) and live_responses[live_idx]:
-            accumulated.append({
-                "role": "assistant",
-                "content": live_responses[live_idx],
-            })
-            live_idx += 1
+        # Response i-1 belongs between request i-1 and the new client-side
+        # messages in request i.
+        if recorded_previous and len(requests) - 1 < len(live_responses):
+            response = live_responses[len(requests) - 1]
+            if response:
+                accumulated.append(_assistant_message(response))
 
         # Append the new client messages.
-        accumulated.extend(new_msgs)
+        accumulated.extend(extract_new_client_messages(recorded_previous, req.messages))
 
         # Build the replay request with the full accumulated history.
         requests.append(ReplayRequest(
@@ -180,7 +193,9 @@ def build_live_history(
             tools=req.tools,
             max_tokens=req.max_tokens,
             model=req.model,
+            extra_params=dict(req.extra_params),
         ))
+        recorded_previous = req.messages
 
     return requests
 
@@ -261,6 +276,7 @@ class ReplayPlayer:
         ignored on the request-level path.
         """
         if self.history_mode == "live":
+            self._live_responses = []
             requests = build_live_history(entries, self._live_responses)
         else:
             requests = [extract_request(e) for e in entries]
@@ -285,19 +301,27 @@ class ReplayPlayer:
             async with sem:
                 return await self._send_request(req)
 
-        if self.history_mode == "live" and self.concurrency <= 1:
+        if self.history_mode == "live":
             # Sequential live-history replay (history depends on prior
             # responses; concurrent live replay isn't well-defined).
             for i, req in enumerate(requests):
                 result = await self._paced_send(req)
                 results.append(result)
-                self._live_responses.append(result.generated_text if result.success else "")
-                # Rebuild remaining entries in live-history with the updated
-                # responses so KV-cache prefixes stay aligned turn to turn.
-                new_reqs = build_live_history(entries[i + 1:], self._live_responses)
-                for j, r in enumerate(requests[i + 1:]):
-                    if j < len(new_reqs):
-                        r.messages = new_reqs[j].messages
+                response = result.generated_message if result.success else None
+                if response is None and result.success:
+                    response = result.generated_text
+                self._live_responses.append(response or "")
+                if i + 1 < len(requests):
+                    next_recorded = extract_request(entries[i + 1])
+                    new_messages = extract_new_client_messages(
+                        extract_request(entries[i]).messages,
+                        next_recorded.messages,
+                    )
+                    requests[i + 1].messages = (
+                        list(req.messages)
+                        + ([_assistant_message(response)] if response else [])
+                        + new_messages
+                    )
         elif self.history_mode == "verbatim" and any(
                 isinstance(e.get("user_id"), int) for e in entries):
             # Session-aware concurrency: group per user_id, keep each
@@ -419,14 +443,17 @@ class ReplayPlayer:
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        body.update(req.extra_params)
         if req.tools:
             body["tools"] = req.tools
 
         t0 = time.perf_counter()
         ttft = None
         content_parts: List[str] = []
+        reasoning_parts: List[str] = []
+        tool_calls: Dict[int, Dict[str, Any]] = {}
         itl_values: List[float] = []
-        last_chunk_time = None
+        last_generation_time = None
         input_tokens = None
         output_tokens = None
         status_code = None
@@ -451,14 +478,6 @@ class ReplayPlayer:
                         chunk = json.loads(data_str)
                     except json.JSONDecodeError:
                         continue
-                    now = time.perf_counter()
-                    if ttft is None:
-                        ttft = (now - t0) * 1000
-                        last_chunk_time = now
-                    else:
-                        itl_values.append((now - last_chunk_time) * 1000)
-                        last_chunk_time = now
-
                     choices = chunk.get("choices", [])
                     if not choices:
                         if chunk.get("usage"):
@@ -466,8 +485,33 @@ class ReplayPlayer:
                             output_tokens = chunk["usage"].get("completion_tokens")
                         continue
                     delta = choices[0].get("delta", {})
-                    if delta.get("content"):
-                        content_parts.append(delta["content"])
+                    content = delta.get("content") or ""
+                    reasoning = delta.get("reasoning_content") or ""
+                    delta_tool_calls = delta.get("tool_calls") or []
+                    has_generation = bool(content or reasoning or delta_tool_calls)
+                    if has_generation:
+                        now = time.perf_counter()
+                        if ttft is None:
+                            ttft = (now - t0) * 1000
+                        elif last_generation_time is not None:
+                            itl_values.append((now - last_generation_time) * 1000)
+                        last_generation_time = now
+                    if content:
+                        content_parts.append(content)
+                    if reasoning:
+                        reasoning_parts.append(reasoning)
+                    for call in delta_tool_calls:
+                        call_index = call.get("index", 0)
+                        target = tool_calls.setdefault(call_index, {
+                            "id": call.get("id", ""),
+                            "type": call.get("type", "function"),
+                            "function": {"name": "", "arguments": ""},
+                        })
+                        if call.get("id"):
+                            target["id"] = call["id"]
+                        function = call.get("function") or {}
+                        target["function"]["name"] += function.get("name", "") or ""
+                        target["function"]["arguments"] += function.get("arguments", "") or ""
         except Exception as e:
             return ReplayResult(
                 index=req.index, success=False, error=str(e),
@@ -475,12 +519,22 @@ class ReplayPlayer:
             )
 
         e2e = (time.perf_counter() - t0) * 1000
+        generated_text = "".join(content_parts)
+        generated_message: Dict[str, Any] = {
+            "role": "assistant",
+            "content": generated_text or None,
+        }
+        if reasoning_parts:
+            generated_message["reasoning_content"] = "".join(reasoning_parts)
+        if tool_calls:
+            generated_message["tool_calls"] = [tool_calls[i] for i in sorted(tool_calls)]
         return ReplayResult(
             index=req.index, success=True,
             ttft_ms=ttft, e2e_ms=e2e,
             input_tokens=input_tokens, output_tokens=output_tokens,
             itl_values=itl_values,
-            generated_text="".join(content_parts),
+            generated_text=generated_text,
+            generated_message=generated_message,
             status_code=status_code,
         )
 

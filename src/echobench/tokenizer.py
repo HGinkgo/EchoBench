@@ -242,6 +242,19 @@ class TokenizerManager:
             self.tokenizer, messages, add_generation_prompt=add_generation_prompt
         )
 
+    def _native_tokenize_chat(
+        self, messages: list[dict], add_generation_prompt: bool = True
+    ) -> list:
+        """Use the tokenizer's own chat template when EvalScope is unavailable."""
+        encoded = self.tokenizer.apply_chat_template(
+            messages,
+            tokenize=True,
+            add_generation_prompt=add_generation_prompt,
+        )
+        if hasattr(encoded, "get") and "input_ids" in encoded:
+            return encoded["input_ids"]
+        return encoded
+
     def count_chat_tokens(self, messages: list[dict]) -> int:
         """Count tokens for chat-formatted messages.
 
@@ -250,7 +263,7 @@ class TokenizerManager:
         """
         # Check if tokenizer has chat_template
         if self.tokenizer.chat_template is not None:
-            return len(self._tokenize_chat(messages, add_generation_prompt=True))
+            return len(self.chat_token_ids(messages))
 
         # Fallback: simple role/content format
         total_text = ""
@@ -261,13 +274,28 @@ class TokenizerManager:
         total_text += "<|assistant|>\n"  # Add generation prompt
         return self.count_tokens(total_text)
 
+    def chat_token_ids(self, messages: list[dict]) -> list:
+        """Return the model input token ids, including the generation prompt."""
+        if self.tokenizer.chat_template is not None:
+            try:
+                return self._tokenize_chat(messages, add_generation_prompt=True)
+            except ImportError:
+                return self._native_tokenize_chat(messages, add_generation_prompt=True)
+
+        text = "".join(
+            f"<|{message.get('role', '')}|>\n{message.get('content', '')}\n"
+            for message in messages
+        )
+        text += "<|assistant|>\n"
+        return self.tokenizer.encode(text, add_special_tokens=False)
+
     def count_input_tokens_from_request(self, request_json_str: str) -> int:
         """Count input tokens from a serialized request JSON — same as OpenaiPlugin._count_input_tokens."""
         import json
         request = json.loads(request_json_str)
         if 'messages' in request:
             # Match count_chat_tokens: include the generation prompt tokens.
-            return len(self._tokenize_chat(request['messages'], add_generation_prompt=True))
+            return self.count_chat_tokens(request['messages'])
         elif 'prompt' in request:
             prompt = request['prompt']
             if isinstance(prompt, list):

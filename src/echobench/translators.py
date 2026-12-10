@@ -1,11 +1,12 @@
-"""Bidirectional Anthropic ↔ OpenAI API translation.
+"""Translate Anthropic ↔ OpenAI message, tool, and request formats.
 
-Converts messages, tool schemas, and streaming SSE events between the two
-API shapes so that:
+Converts messages and tool schemas between the two API shapes so that:
 - The **recorder** can capture a real Anthropic-agent session and store it
   in OpenAI chat-completions format (replayable against any endpoint).
 - The **player** can replay OpenAI-format recordings against an Anthropic
   endpoint, or vice versa, by translating on the fly.
+
+Streaming SSE event translation lives in :mod:`echobench.streaming_translators`.
 
 This is NOT a full API reimplementation — it covers the message/tool shapes
 that coding agents actually use (text, tool_use, tool_result, thinking).
@@ -18,6 +19,13 @@ from __future__ import annotations
 import json
 import uuid
 from typing import Any, Dict, List
+
+from echobench.streaming_translators import (
+    StreamingToolCallAccumulator as StreamingToolCallAccumulator,
+)
+from echobench.streaming_translators import (
+    openai_chunk_to_anthropic_events as openai_chunk_to_anthropic_events,
+)
 
 # ── Message translation: Anthropic → OpenAI ────────────────────────────────────
 
@@ -49,8 +57,9 @@ def anthropic_to_openai_message(msg: Dict) -> Dict:
     if not isinstance(content, list):
         return {"role": role, "content": str(content) if content else ""}
 
-    # Composite content — extract text, tool_calls, tool_results.
+    # Composite content — preserve multimodal parts and extract tool calls.
     text_parts: List[str] = []
+    image_parts: List[Dict] = []
     tool_calls: List[Dict] = []
     tool_results: List[Dict] = []
     thinking_parts: List[str] = []
@@ -59,28 +68,69 @@ def anthropic_to_openai_message(msg: Dict) -> Dict:
         btype = block.get("type", "text")
         if btype == "text":
             text_parts.append(block.get("text", ""))
+        elif btype == "image":
+            source = block.get("source", {})
+            if source.get("type") == "base64":
+                media_type = source.get("media_type", "application/octet-stream")
+                image_url = f"data:{media_type};base64,{source.get('data', '')}"
+            elif source.get("type") == "url":
+                image_url = source.get("url", "")
+            else:
+                continue
+            image_parts.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": image_url},
+                }
+            )
         elif btype == "tool_use":
-            tool_calls.append({
-                "id": block.get("id", f"call_{uuid.uuid4().hex[:8]}"),
-                "type": "function",
-                "function": {
-                    "name": block.get("name", ""),
-                    "arguments": json.dumps(block.get("input", {})),
-                },
-            })
+            tool_calls.append(
+                {
+                    "id": block.get("id", f"call_{uuid.uuid4().hex[:8]}"),
+                    "type": "function",
+                    "function": {
+                        "name": block.get("name", ""),
+                        "arguments": json.dumps(block.get("input", {})),
+                    },
+                }
+            )
         elif btype == "tool_result":
             # Anthropic nests tool_result inside a user message; OpenAI uses
             # a separate "tool" role message with tool_call_id.
             result_content = block.get("content", "")
             if isinstance(result_content, list):
-                result_content = " ".join(
-                    b.get("text", "") for b in result_content if b.get("type") == "text"
-                )
-            tool_results.append({
-                "role": "tool",
-                "tool_call_id": block.get("tool_use_id", ""),
-                "content": str(result_content),
-            })
+                result_parts = []
+                for result_block in result_content:
+                    if result_block.get("type") == "text":
+                        result_parts.append(result_block.get("text", ""))
+                    elif result_block.get("type") == "image":
+                        source = result_block.get("source", {})
+                        if source.get("type") == "base64":
+                            media_type = source.get("media_type", "application/octet-stream")
+                            image_url = f"data:{media_type};base64,{source.get('data', '')}"
+                        elif source.get("type") == "url":
+                            image_url = source.get("url", "")
+                        else:
+                            continue
+                        result_parts.append(
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": image_url},
+                            }
+                        )
+                if any(isinstance(part, dict) for part in result_parts):
+                    result_content = [
+                        {"type": "text", "text": part} if isinstance(part, str) else part for part in result_parts
+                    ]
+                else:
+                    result_content = " ".join(result_parts)
+            tool_results.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": block.get("tool_use_id", ""),
+                    "content": result_content,
+                }
+            )
         elif btype == "thinking":
             thinking_parts.append(block.get("thinking", ""))
 
@@ -91,18 +141,33 @@ def anthropic_to_openai_message(msg: Dict) -> Dict:
         result["content"] = "\n".join(text_parts) if text_parts else (None if tool_calls else "")
         if tool_calls:
             result["tool_calls"] = tool_calls
+        if thinking_parts:
+            result["reasoning_content"] = "\n".join(thinking_parts)
     # User turns with tool_results become separate "tool" messages.
     elif tool_results:
         # If there's also text, keep it as a user message; tool results go
         # to separate messages (caller handles splitting).
-        if text_parts:
-            result["content"] = "\n".join(text_parts)
+        if text_parts or image_parts:
+            result["content"] = (
+                [
+                    *({"type": "text", "text": text} for text in text_parts),
+                    *image_parts,
+                ]
+                if image_parts
+                else "\n".join(text_parts)
+            )
             result["_tool_results"] = tool_results  # caller extracts these
         else:
             # Pure tool result — return the first one; caller handles multiple.
             return tool_results[0] if len(tool_results) == 1 else {"_tool_results": tool_results}
     else:
-        result["content"] = "\n".join(text_parts) if text_parts else ""
+        if image_parts:
+            result["content"] = [
+                *({"type": "text", "text": text} for text in text_parts),
+                *image_parts,
+            ]
+        else:
+            result["content"] = "\n".join(text_parts) if text_parts else ""
 
     return result
 
@@ -115,13 +180,49 @@ def anthropic_messages_to_openai(messages: List[Dict]) -> List[Dict]:
         if "_tool_results" in converted:
             # Split: keep the user text message, then append tool result messages.
             tool_results = converted.pop("_tool_results")
-            out.append(converted)
+            if converted.get("content"):
+                out.append(converted)
             out.extend(tool_results)
         elif isinstance(converted, list):
             out.extend(converted)
         else:
             out.append(converted)
     return out
+
+
+def anthropic_request_to_openai(body: Dict) -> Dict:
+    """Convert the request-level Anthropic fields used by Messages API."""
+    messages = anthropic_messages_to_openai(body.get("messages", []))
+    system = body.get("system")
+    if isinstance(system, str) and system:
+        messages.insert(0, {"role": "system", "content": system})
+    elif isinstance(system, list):
+        system_text = "\n".join(block.get("text", "") for block in system if block.get("type") == "text")
+        if system_text:
+            messages.insert(0, {"role": "system", "content": system_text})
+
+    converted = {"messages": messages}
+    if body.get("tools"):
+        converted["tools"] = anthropic_tools_to_openai(body["tools"])
+    if body.get("max_tokens") is not None:
+        converted["max_tokens"] = body["max_tokens"]
+    for name in ("temperature", "top_p", "top_k", "stop_sequences"):
+        if name in body:
+            target = "stop" if name == "stop_sequences" else name
+            converted[target] = body[name]
+    tool_choice = body.get("tool_choice")
+    if isinstance(tool_choice, dict):
+        choice_type = tool_choice.get("type")
+        if choice_type in ("auto", "none"):
+            converted["tool_choice"] = choice_type
+        elif choice_type == "any":
+            converted["tool_choice"] = "required"
+        elif choice_type == "tool":
+            converted["tool_choice"] = {
+                "type": "function",
+                "function": {"name": tool_choice.get("name", "")},
+            }
+    return converted
 
 
 # ── Tool schema translation ───────────────────────────────────────────────────
@@ -135,157 +236,63 @@ def anthropic_tools_to_openai(tools: List[Dict]) -> List[Dict]:
     """
     out = []
     for t in tools:
-        out.append({
-            "type": "function",
-            "function": {
-                "name": t.get("name", ""),
-                "description": t.get("description", ""),
-                "parameters": t.get("input_schema", {"type": "object", "properties": {}}),
-            },
-        })
+        out.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": t.get("name", ""),
+                    "description": t.get("description", ""),
+                    "parameters": t.get("input_schema", {"type": "object", "properties": {}}),
+                },
+            }
+        )
     return out
 
 
-# ── Streaming SSE event translation ────────────────────────────────────────────
-
-class StreamingToolCallAccumulator:
-    """Accumulate fragmented OpenAI tool_call deltas into complete calls.
-
-    OpenAI streams tool calls as fragments:
-        delta.tool_calls[0].id = "call_abc"
-        delta.tool_calls[0].function.name = "read_file"
-        delta.tool_calls[0].function.arguments = "{\"pa"   (partial JSON)
-        delta.tool_calls[0].function.arguments = "th\":\"x\"}"
-
-    This accumulator reconstructs the full tool calls for re-emission as
-    Anthropic ``input_json_delta`` events.
-    """
-
-    def __init__(self):
-        self._slots: Dict[int, Dict[str, Any]] = {}
-
-    def feed(self, delta_tool_calls: List[Dict]) -> None:
-        for tc in delta_tool_calls:
-            idx = tc.get("index", 0)
-            slot = self._slots.setdefault(idx, {"id": "", "name": "", "args": ""})
-            if tc.get("id"):
-                slot["id"] = tc["id"]
-            fn = tc.get("function", {})
-            if fn.get("name"):
-                slot["name"] = fn["name"]
-            if fn.get("arguments"):
-                slot["args"] += fn["arguments"]
-
-    @property
-    def tool_calls(self) -> List[Dict]:
-        return [
-            {"id": s["id"] or f"call_{i}", "name": s["name"], "arguments": s["args"]}
-            for i, s in sorted(self._slots.items())
-        ]
-
-
-def openai_chunk_to_anthropic_events(
-    chunk: Dict, msg_id: str, model: str,
-    accumulator: StreamingToolCallAccumulator,
-    started: bool,
-) -> tuple:
-    """Translate one OpenAI streaming chunk into Anthropic SSE events.
-
-    Returns (events_list, started_flag). The caller emits these as SSE
-    ``event: ...\\ndata: ...`` pairs.
-    """
-    events: List[Dict] = []
-    new_started = started
-
-    choices = chunk.get("choices", [])
-    if not choices:
-        # Usage-only chunk (end of stream).
-        usage = chunk.get("usage")
-        if usage:
-            events.append({
-                "event": "message_delta",
-                "data": {
-                    "type": "message_delta",
-                    "usage": {
-                        "input_tokens": usage.get("prompt_tokens", 0),
-                        "output_tokens": usage.get("completion_tokens", 0),
-                    },
-                    "stop_reason": "end_turn",
-                },
-            })
-            events.append({"event": "message_stop", "data": {"type": "message_stop"}})
-        return events, new_started
-
-    choice = choices[0]
-    delta = choice.get("delta", {})
-
-    if not started:
-        events.append({
-            "event": "message_start",
-            "data": {
-                "type": "message_start",
-                "message": {
-                    "id": msg_id,
-                    "type": "message",
-                    "role": "assistant",
-                    "model": model,
-                    "content": [],
-                    "stop_reason": None,
-                    "usage": {"input_tokens": 0, "output_tokens": 0},
-                },
-            },
-        })
-        new_started = True
-
-    # Text content
-    if delta.get("content"):
-        events.append({
-            "event": "content_block_delta",
-            "data": {
-                "type": "content_block_delta",
-                "delta": {"type": "text_delta", "text": delta["content"]},
-            },
-        })
-
-    # Tool calls — accumulate and emit as input_json_delta
-    if delta.get("tool_calls"):
-        accumulator.feed(delta["tool_calls"])
-        for tc in delta["tool_calls"]:
-            idx = tc.get("index", 0)
-            fn = tc.get("function", {})
-            if fn.get("name"):
-                events.append({
-                    "event": "content_block_start",
-                    "data": {
-                        "type": "content_block_start",
-                        "index": idx,
-                        "content_block": {"type": "tool_use", "id": tc.get("id", ""), "name": fn["name"], "input": {}},
-                    },
-                })
-            if fn.get("arguments"):
-                events.append({
-                    "event": "content_block_delta",
-                    "data": {
-                        "type": "content_block_delta",
-                        "index": idx,
-                        "delta": {"type": "input_json_delta", "partial_json": fn["arguments"]},
-                    },
-                })
-
-    # Finish reason
-    if choice.get("finish_reason"):
-        stop_reason = "end_turn"
-        if choice["finish_reason"] == "tool_calls":
-            stop_reason = "tool_use"
-        events.append({
-            "event": "message_delta",
-            "data": {"type": "message_delta", "delta": {"stop_reason": stop_reason}},
-        })
-
-    return events, new_started
+def openai_response_to_anthropic(response: Dict) -> Dict:
+    """Convert a non-streaming chat completion to an Anthropic message."""
+    choice = response["choices"][0]
+    message = choice["message"]
+    content = []
+    reasoning = message.get("reasoning_content") or message.get("thinking")
+    if reasoning:
+        content.append({"type": "thinking", "thinking": reasoning})
+    if message.get("content"):
+        content.append({"type": "text", "text": message["content"]})
+    for tool_call in message.get("tool_calls") or []:
+        function = tool_call["function"]
+        content.append(
+            {
+                "type": "tool_use",
+                "id": tool_call["id"],
+                "name": function["name"],
+                "input": json.loads(function.get("arguments") or "{}"),
+            }
+        )
+    usage = response.get("usage") or {}
+    finish_reason = choice.get("finish_reason")
+    if finish_reason == "stop" and message.get("tool_calls"):
+        finish_reason = "tool_calls"
+    return {
+        "id": response["id"],
+        "type": "message",
+        "role": "assistant",
+        "model": response["model"],
+        "content": content,
+        "stop_reason": {
+            "tool_calls": "tool_use",
+            "length": "max_tokens",
+        }.get(finish_reason, "end_turn"),
+        "stop_sequence": None,
+        "usage": {
+            "input_tokens": usage.get("prompt_tokens", 0),
+            "output_tokens": usage.get("completion_tokens", 0),
+        },
+    }
 
 
 # ── Endpoint/URL helpers ──────────────────────────────────────────────────────
+
 
 def detect_api_type(endpoint: str) -> str:
     """Auto-detect whether an endpoint is OpenAI or Anthropic based on URL."""

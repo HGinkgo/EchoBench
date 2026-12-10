@@ -169,6 +169,35 @@ def test_prefix_cache_delta_no_external_keys():
     assert "external_prefix_cache_token_hit_rate" not in delta
 
 
+def test_multi_endpoint_delta_uses_only_common_endpoints():
+    poller = SystemMetricsPoller(
+        ["a=http://a/metrics", "b=http://b/metrics"], 5, "vllm"
+    )
+    start = {
+        "_metrics_endpoint_samples": {
+            "a": {"prefix_cache_query_tokens": 100, "prefix_cache_hit_tokens": 10,
+                  "prefix_cache_engines": {"0": {"query_tokens": 100, "hit_tokens": 10}}},
+        },
+        "prefix_cache_query_tokens": 100,
+        "prefix_cache_hit_tokens": 10,
+    }
+    end = {
+        "_metrics_endpoint_samples": {
+            "a": {"prefix_cache_query_tokens": 150, "prefix_cache_hit_tokens": 20,
+                  "prefix_cache_engines": {"0": {"query_tokens": 150, "hit_tokens": 20}}},
+            "b": {"prefix_cache_query_tokens": 10000, "prefix_cache_hit_tokens": 9000,
+                  "prefix_cache_engines": {"0": {"query_tokens": 10000, "hit_tokens": 9000}}},
+        },
+        "prefix_cache_query_tokens": 10150,
+        "prefix_cache_hit_tokens": 9020,
+    }
+    delta = poller.compute_prefix_cache_delta(start, end)
+    assert delta["prefix_cache_query_tokens_delta"] == 50
+    assert delta["prefix_cache_hit_tokens_delta"] == 10
+    assert delta["prefix_cache_token_hit_rate"] == 0.2
+    assert set(delta["prefix_cache_engines"]) == {"a:0"}
+
+
 def test_prefix_cache_delta_counter_reset():
     """If the backend restarted mid-run, counters go backwards. The delta must
     be flagged and the hit rate must NOT be computed (a negative delta would

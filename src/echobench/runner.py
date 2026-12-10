@@ -3,26 +3,25 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import platform
 import signal
-import statistics
 import time
 from typing import Dict, List, Optional
 
-from prettytable import PrettyTable
 from tqdm import tqdm
 
 from echobench.config import BenchmarkConfig
 from echobench.context import UserContext
-from echobench.hitrate_runner import HitRateMixin
+from echobench.hitrate_runner import HitRateRunner
+from echobench.result_writer import append_history, generate_markdown_report, write_result
 from echobench.runner_common import (
     _build_evalscope_client,
     _fmt_val,
-    _is_transient_error,
-    _summarize_error,
+    _is_transient_error,  # noqa: F401 - historical public re-export
+    _summarize_error,  # noqa: F401 - historical public re-export
     classify_error,
+    preflight_check,
 )
 from echobench.scheduler import get_scheduler
 from echobench.stats import percentiles as _percentiles
@@ -32,7 +31,7 @@ from echobench.tokenizer import TokenizerManager
 logger = logging.getLogger("echobench")
 
 
-class BenchmarkRunner(HitRateMixin):
+class BenchmarkRunner:
     """Main orchestrator — delegates HTTP/metrics to EvalScope."""
 
     def __init__(self, config: BenchmarkConfig):
@@ -51,6 +50,7 @@ class BenchmarkRunner(HitRateMixin):
         self._turn_records: List[Dict] = []
         self._timeline_events: List[Dict] = []
 
+        self._hitrate_runner: Optional[HitRateRunner] = None
         self._shutdown = False
         # Two-phase timing: setup (tokenizer + content generation) is separated
         # from the actual benchmark window so reported Duration reflects only
@@ -95,7 +95,8 @@ class BenchmarkRunner(HitRateMixin):
 
         # Dispatch to the controlled hit-rate test mode.
         if self.config.mode == "hitrate":
-            await self._run_hitrate()
+            self._hitrate_runner = HitRateRunner(self.config, self.tokenizer_manager)
+            await self._hitrate_runner.run()
             return
 
         # 1. Initialize tokenizer
@@ -204,74 +205,7 @@ class BenchmarkRunner(HitRateMixin):
         await self._finalize()
 
     async def _preflight_check(self):
-        """Send one minimal request to confirm the endpoint is reachable and the
-        model responds.
-
-        Transient failures (connection reset while the server is still loading
-        its weights, timeouts) are retried with backoff; a persistent failure
-        aborts the run with an actionable message instead of burning content
-        generation on an all-error benchmark. ``--no-preflight`` skips the probe
-        entirely (useful when the gateway resets this tiny probe but serves real
-        traffic fine).
-        """
-        if not self.config.preflight:
-            logger.info("Pre-flight check skipped (--no-preflight).")
-            return
-
-        attempts = max(1, int(self.config.preflight_retries or 1))
-        probe_timeout = min(30, self.config.request_timeout)
-        logger.info("Pre-flight check: probing %s ...", self.config.endpoint)
-
-        messages = [{"role": "user", "content": "hi"}]
-        try:
-            request_body = self._api_plugin.build_request(messages)
-        except Exception as e:
-            raise RuntimeError(f"Pre-flight: failed to build request: {e}") from e
-        if request_body is None:
-            raise RuntimeError("Pre-flight: build_request returned None — check --endpoint/--model.")
-
-        last = "unknown error"
-        for attempt in range(1, attempts + 1):
-            transient = True
-            try:
-                bd = await asyncio.wait_for(
-                    self._http_client.post(request_body), timeout=probe_timeout
-                )
-            except asyncio.TimeoutError:
-                last = (f"timed out after {probe_timeout}s — is the server up and "
-                        "has it finished loading the model?")
-            except Exception as e:
-                last = f"{type(e).__name__}: {e}"
-                transient = _is_transient_error(e)
-            else:
-                if bd.success:
-                    logger.info("Pre-flight check OK (attempt %d/%d).", attempt, attempts)
-                    return
-                detail = _summarize_error(bd.error)
-                last = f"server rejected the probe (status={bd.status_code}, {detail})"
-                # EvalScope's client never raises: a transport failure comes back
-                # as status_code=None (connection reset, refused, DNS, TLS...).
-                # Those — and 5xx — are worth retrying; 4xx is not.
-                transient = bd.status_code is None or bd.status_code >= 500
-
-            if not transient:
-                break
-            if attempt < attempts:
-                delay = min(2 ** (attempt - 1), 8)
-                logger.warning(
-                    "Pre-flight attempt %d/%d failed (%s) — retrying in %ds ...",
-                    attempt, attempts, last, delay,
-                )
-                await asyncio.sleep(delay)
-
-        raise RuntimeError(
-            f"Pre-flight: request to {self.config.endpoint} failed: {last}.\n"
-            "  Check --endpoint / --model / --api-key, and that the server has "
-            "finished loading the model.\n"
-            "  If the server is up and serves real traffic, re-run with "
-            "--no-preflight to skip this probe."
-        )
-
+        await preflight_check(self.config, self._api_plugin, self._http_client)
 
     async def _generate_content(self):
         """Generate system/user-prefix/turn-input content off the event loop."""
@@ -444,8 +378,8 @@ class BenchmarkRunner(HitRateMixin):
             self._pbar.update(1)
 
     def _print_verbose_turn(self, t: dict):
-        uid = t["user_id"]
-        tid = t["turn_id"]
+        uid = t.get("user_id", "-")
+        tid = t.get("turn_id", t.get("index", "-"))
         max_ctx = self.config.max_context_tokens
         ctx_tok = t.get("context_tokens", 0)
         ctx_str = f"{ctx_tok//1000}K/{max_ctx//1000}K" if ctx_tok >= 1000 else f"{ctx_tok}/{max_ctx}"
@@ -627,13 +561,7 @@ class BenchmarkRunner(HitRateMixin):
             },
         }
 
-        import os
-        out_dir = os.path.dirname(self.config.output)
-        if out_dir and not os.path.exists(out_dir):
-            os.makedirs(out_dir, exist_ok=True)
-
-        with open(self.config.output, "w", encoding="utf-8") as f:
-            json.dump(result, f, indent=2, ensure_ascii=False, default=str)
+        write_result(self.config.output, result)
 
         # Append a compact one-line record (config + summary + per-user aggregates)
         # to the history JSONL so results accumulate across runs.
@@ -644,276 +572,37 @@ class BenchmarkRunner(HitRateMixin):
         logger.info("Results saved to: %s", self.config.output)
 
     def _append_history(self, result: dict, setup_time_s: float, bench_time_s: float):
-        """Append a queryable record to the JSONL history file (one line per run).
-
-        Keeps the line compact: full config + summary + per-user aggregates, but
-        NOT the full per-turn / timeline / metrics-sample arrays (those live in
-        the ``--output`` file referenced by ``output_file``).
-        """
-        if not self.config.history:
-            return
-        import os
-        from datetime import datetime
-
-        record = {
-            "timestamp": datetime.now().isoformat(timespec="seconds"),
-            "output_file": os.path.abspath(self.config.output),
-            "config": result["config"],
-            "summary": result["summary"],
-            "timing": {"setup_time_s": setup_time_s, "bench_time_s": bench_time_s},
-            # Per-user aggregates only (drop the heavy per-turn detail).
-            "users": [
-                {"user_id": u["user_id"], "aggregate": u["aggregate"]}
-                for u in result.get("users", [])
-            ],
-        }
-        try:
-            out_dir = os.path.dirname(self.config.history)
-            if out_dir and not os.path.exists(out_dir):
-                os.makedirs(out_dir, exist_ok=True)
-            # Append mode — each run adds exactly one line.
-            with open(self.config.history, "a", encoding="utf-8") as f:
-                f.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
-            logger.info("History appended to: %s", self.config.history)
-        except OSError as e:
-            logger.warning("Failed to append history to %s: %s", self.config.history, e)
+        append_history(self.config, result, setup_time_s, bench_time_s)
 
     # ── Pretty output ──
 
     def _has_all_failures(self) -> bool:
         """Return True if every turn/request failed (for CI exit code 2)."""
-        if not self._turn_records and not getattr(self, "_hitrate_records", None):
-            return True
-        records = self._turn_records or getattr(self, "_hitrate_records", []) or []
-        if records:
-            return all(not r.get("success", False) for r in records)
-        return True
+        if self._hitrate_runner is not None:
+            return self._hitrate_runner.has_all_failures()
+        return not any(record.get("success") for record in self._turn_records)
 
     def _generate_markdown_report(self, result: dict):
-        """Write a Markdown report alongside the JSON results."""
-        try:
-            from echobench.report import generate_report
-            md_path = self.config.output.rsplit(".", 1)[0] + ".md"
-            generate_report(result, output_path=md_path)
-            logger.info("Markdown report saved to: %s", md_path)
-        except Exception as e:
-            logger.warning("Failed to generate Markdown report: %s", e)
+        generate_markdown_report(self.config, result)
 
     def _print_final_summary(self, bench_time_s: float, setup_time_s: float = 0.0):
-        success_turns = [t for t in self._turn_records if t.get("success")]
-        error_turns = [t for t in self._turn_records if not t.get("success")]
-        total_reqs = len(self._turn_records)
+        from echobench.runner_output import print_scenario_summary
 
-        total_in_tok = sum(t.get("input_tokens", 0) or 0 for t in success_turns)
-        total_out_tok = sum(t.get("output_tokens", 0) or 0 for t in success_turns)
-        total_comp = sum(len(uc.compaction_events) for uc in self._user_contexts.values())
-
-        # ── Common Metrics Table ──
-        ct = PrettyTable()
-        ct.field_names = ["Metric", "Value"]
-        ct.align["Metric"] = "l"
-        ct.align["Value"] = "r"
-        ct.add_row(["Setup Time", f"{setup_time_s:.2f} s"])
-        ct.add_row(["Duration", f"{bench_time_s:.2f} s"])
-        ct.add_row(["Total Requests", str(total_reqs)])
-        ct.add_row(["Success Requests", str(len(success_turns))])
-        ct.add_row(["Failed Requests", str(len(error_turns))])
-        ct.add_row(["Total Input Tokens", f"{total_in_tok:,}"])
-        ct.add_row([
-            "Prefill Token Throughput",
-            f"{total_in_tok / bench_time_s:.2f} tok/s" if bench_time_s > 0 else "N/A",
-        ])
-        ct.add_row(["Total Output Tokens", f"{total_out_tok:,}"])
-        ct.add_row([
-            "Request Throughput",
-            f"{len(success_turns) / bench_time_s:.4f} req/s" if bench_time_s > 0 else "N/A",
-        ])
-        ct.add_row([
-            "Output Token Throughput",
-            f"{total_out_tok / bench_time_s:.2f} tok/s" if bench_time_s > 0 else "N/A",
-        ])
-        # Decode-only throughput: total output tokens / sum of per-request decode
-        # times (e2e - ttft). Isolates generation speed from prefill/TTFT.
-        # (Borrowed from llmperf's incremental_throughput.)
-        decode_time_s = sum(
-            (t.get("e2e_latency_ms", 0) - t.get("ttft_ms", 0)) / 1000
-            for t in success_turns
-            if t.get("e2e_latency_ms") and t.get("ttft_ms")
-            and t["e2e_latency_ms"] > t["ttft_ms"]
+        user_aggregates = {
+            user_id: self._compute_user_aggregate(user_id)
+            for user_id in sorted(self._user_contexts)
+        }
+        total_compactions = sum(
+            len(context.compaction_events) for context in self._user_contexts.values()
         )
-        ct.add_row([
-            "Decode Throughput (excl prefill)",
-            f"{total_out_tok / decode_time_s:.2f} tok/s" if decode_time_s > 0 else "N/A",
-        ])
-        ct.add_row([
-            "Total Token Throughput",
-            f"{(total_in_tok + total_out_tok) / bench_time_s:.2f} tok/s" if bench_time_s > 0 else "N/A",
-        ])
-        ct.add_row(["Total Compactions", str(total_comp)])
-        if self._prefix_cache_delta:
-            # Always show the hit-rate row so it's not lost when only tokens print.
-            def _rate_str(rate, reset):
-                if reset:
-                    return "N/A (counter reset)"
-                if rate is not None:
-                    return f"{rate * 100:.2f}%"
-                return "0.00%"  # no queries -> nothing reused
-            tok_rate = self._prefix_cache_delta.get("prefix_cache_token_hit_rate")
-            ct.add_row([
-                "HBM Prefix Cache Token Hit Rate",
-                _rate_str(tok_rate, self._prefix_cache_delta.get("prefix_cache_counter_reset")),
-            ])
-            # Counter deltas arrive as floats from Prometheus parsing — display as ints.
-            hit_tok = int(self._prefix_cache_delta.get("prefix_cache_hit_tokens_delta", 0))
-            q_tok = int(self._prefix_cache_delta.get("prefix_cache_query_tokens_delta", 0))
-            ct.add_row(["HBM Prefix Cache Hit Tokens", f"{hit_tok:,}"])
-            ct.add_row(["HBM Prefix Cache Query Tokens", f"{q_tok:,}"])
-            evictions = int(self._prefix_cache_delta.get("prefix_cache_evictions_delta", 0))
-            if evictions > 0:
-                ct.add_row(["HBM Prefix Cache Evictions", str(evictions)])
-            ext_tok_rate = self._prefix_cache_delta.get("external_prefix_cache_token_hit_rate")
-            ct.add_row([
-                "External Prefix Cache Token Hit Rate",
-                _rate_str(ext_tok_rate, self._prefix_cache_delta.get("external_prefix_cache_counter_reset")),
-            ])
-            ext_hit_tok = int(self._prefix_cache_delta.get("external_prefix_cache_hit_tokens_delta", 0))
-            ext_q_tok = int(self._prefix_cache_delta.get("external_prefix_cache_query_tokens_delta", 0))
-            ct.add_row(["External Prefix Cache Hit Tokens", f"{ext_hit_tok:,}"])
-            ct.add_row(["External Prefix Cache Query Tokens", f"{ext_q_tok:,}"])
-        if error_turns:
-            err_dist = {}
-            for t in error_turns:
-                et = t.get("error_type", "unknown")
-                err_dist[et] = err_dist.get(et, 0) + 1
-            ct.add_row(["Error Distribution", str(err_dist)])
-
-        print("\n" + "=" * 70, flush=True)
-        print("EchoBench - Benchmark Complete", flush=True)
-        print("=" * 70, flush=True)
-        print("\n  Common Metrics", flush=True)
-        print(ct)
-
-        # ── Per-engine prefix cache breakdown (vllm) ──
-        if self._prefix_cache_delta:
-            self._print_engine_table(
-                "HBM Prefix Cache (per engine)",
-                self._prefix_cache_delta.get("prefix_cache_engines", {}),
-            )
-            self._print_engine_table(
-                "External Prefix Cache (per engine)",
-                self._prefix_cache_delta.get("external_prefix_cache_engines", {}),
-            )
-
-        # ── Performance Table (avg/min/P25/P50/P75/P90/P99/max/N) ──
-        perf = PrettyTable()
-        perf.field_names = ["Metric", "Avg", "Min", "P25", "P50", "P75", "P90", "P99", "Max", "N"]
-        perf.align["Metric"] = "l"
-        perf.align = "r"  # default right for numbers
-
-        ttft_pct = _percentiles([t["ttft_ms"] for t in success_turns if t.get("ttft_ms") is not None])
-        e2e_pct = _percentiles([t["e2e_latency_ms"] for t in success_turns if t.get("e2e_latency_ms") is not None])
-        tpot_pct = _percentiles([t["tpot_ms"] for t in success_turns if t.get("tpot_ms") is not None])
-        itl_pct = _percentiles([t["itl_p50_ms"] for t in success_turns if t.get("itl_p50_ms") is not None])
-        in_tok_pct = _percentiles([t["input_tokens"] for t in success_turns if t.get("input_tokens") is not None])
-        out_tok_pct = _percentiles([t["output_tokens"] for t in success_turns if t.get("output_tokens") is not None])
-
-        for name, pct, unit in [
-            ("E2E Latency", e2e_pct, "ms"),
-            ("TTFT", ttft_pct, "ms"),
-            ("TPOT", tpot_pct, "ms"),
-            ("ITL (P50)", itl_pct, "ms"),
-            ("Input Tokens", in_tok_pct, ""),
-            ("Output Tokens", out_tok_pct, ""),
-        ]:
-            if pct:
-                row = [name]
-                for key in ("avg", "min", "P25", "P50", "P75", "P90", "P99", "max", "N"):
-                    v = pct.get(key)
-                    if key == "N":
-                        row.append(str(int(v)))
-                    elif v is not None:
-                        row.append(_fmt_val(v, unit, 2))
-                    else:
-                        row.append("N/A")
-                perf.add_row(row)
-            else:
-                perf.add_row([name] + ["N/A"] * 9)
-
-        print("\n  Performance Results", flush=True)
-        print(perf)
-
-        # ── Per-User Table ──
-        ut = PrettyTable()
-        ut.field_names = ["User", "In Tok", "Out Tok", "Time (s)",
-                          "TTFT (ms)", "TPOT (ms)", "E2E (ms)", "Thru (tok/s)", "Comp", "Succ", "Fail"]
-        ut.align["User"] = "l"
-        ut.align = "r"
-
-        user_rows = []
-        for uid in sorted(self._user_contexts.keys()):
-            agg = self._compute_user_aggregate(uid)
-            ttft = agg.get("ttft", {})
-            e2e = agg.get("e2e_latency", {})
-            tpot = agg.get("tpot", {})
-            ttft_avg = f"{ttft['avg']:.2f}" if ttft else "-"
-            e2e_avg = f"{e2e['avg']:.2f}" if e2e else "-"
-            tpot_avg = f"{tpot['avg']:.3f}" if tpot else "-"
-            thru = f"{agg['throughput_tok_s']:.2f}" if agg.get("throughput_tok_s") else "-"
-            dur = f"{agg['duration_s']:.2f}" if agg.get("duration_s") else "-"
-            row = [
-                f"User {uid+1}",
-                f"{agg['total_input_tokens']:,}",
-                f"{agg['total_output_tokens']:,}",
-                dur,
-                ttft_avg,
-                tpot_avg,
-                e2e_avg,
-                thru,
-                str(agg["compaction_count"]),
-                str(agg["success_count"]),
-                str(agg["error_count"]),
-            ]
-            ut.add_row(row)
-            user_rows.append(agg)
-
-        # ── Summary: best / worst / avg across users ──
-        # For latency: Best=min, Worst=max (lower is better)
-        # For throughput: Best=max, Worst=min (higher is better)
-        # For duration: ambiguous, keep Best=min, Worst=max (faster completion)
-        if user_rows:
-            def _val(key, fn):
-                vals = [float(r.get(key, 0) or 0) for r in user_rows if r.get(key)]
-                if not vals:
-                    return "-"
-                fmt = ".2f" if max(vals) < 100 else ".1f"
-                return f"{fn(vals):{fmt}}"
-
-            def _pct(pct_key, fn):
-                vals = [float(r.get(pct_key, {}).get("avg", 0)) for r in user_rows if r.get(pct_key)]
-                if not vals:
-                    return "-"
-                fmt = ".2f" if max(vals) < 100 else ".1f"
-                return f"{fn(vals):{fmt}}"
-
-            for label, fn_latency, fn_thru in [
-                ("Best", min, max),   # best latency=min, best throughput=max
-                ("Worst", max, min),  # worst latency=max, worst throughput=min
-                ("Avg", statistics.mean, statistics.mean),
-            ]:
-                ut.add_row([
-                    label,
-                    "", "",
-                    _val("duration_s", fn_latency),
-                    _pct("ttft", fn_latency),
-                    _pct("tpot", fn_latency),
-                    _pct("e2e_latency", fn_latency),
-                    _val("throughput_tok_s", fn_thru),
-                    "", "", "",
-                ])
-
-        print("\n  Per-User Summary", flush=True)
-        print(ut)
-        print("=" * 70, flush=True)
+        print_scenario_summary(
+            turn_records=self._turn_records,
+            user_aggregates=user_aggregates,
+            total_compactions=total_compactions,
+            prefix_cache_delta=self._prefix_cache_delta,
+            bench_time_s=bench_time_s,
+            setup_time_s=setup_time_s,
+        )
 
     @staticmethod
     def _snapshot_summary(snap: Optional[Dict]) -> str:
@@ -931,36 +620,9 @@ class BenchmarkRunner(HitRateMixin):
         )
 
     def _print_engine_table(self, title: str, engines: dict):
-        """Print a per-engine prefix-cache breakdown (query/hit tokens + rate).
+        from echobench.runner_output import print_engine_table
 
-        Only shown when the backend exposes engine="N" labels; a TOTAL row
-        (summed across engines) is appended so both views are visible.
-        """
-        if not engines:
-            return
-        t = PrettyTable()
-        t.field_names = ["Engine", "Query Tokens", "Hit Tokens", "Hit Rate"]
-        t.align["Engine"] = "l"
-        t.align = "r"
-        total_q = 0
-        total_h = 0
-        for eng in sorted(engines):
-            e = engines[eng]
-            q = int(e.get("query_tokens_delta", 0))
-            h = int(e.get("hit_tokens_delta", 0))
-            total_q += q
-            total_h += h
-            rate = e.get("token_hit_rate")
-            rate_s = f"{rate * 100:.2f}%" if rate is not None else (
-                "reset" if e.get("counter_reset") else "-"
-            )
-            t.add_row([f"engine {eng}", f"{q:,}", f"{h:,}", rate_s])
-        # TOTAL row (sum across engines; rate recomputed from the sums).
-        tot_rate = (total_h / total_q) if total_q > 0 else None
-        tot_rate_s = f"{tot_rate * 100:.2f}%" if tot_rate is not None else "-"
-        t.add_row(["TOTAL", f"{total_q:,}", f"{total_h:,}", tot_rate_s])
-        print(f"\n  {title}", flush=True)
-        print(t)
+        print_engine_table(title, engines)
 
     def _print_banner(self):
         print("=" * 70, flush=True)
@@ -1018,6 +680,8 @@ class BenchmarkRunner(HitRateMixin):
                 raise KeyboardInterrupt
             logger.info("SIGINT received. Initiating graceful shutdown...")
             self._shutdown = True
+            if self._hitrate_runner is not None:
+                self._hitrate_runner.request_shutdown()
             for task in self._user_tasks:
                 if not task.done():
                     task.cancel()
@@ -1040,6 +704,9 @@ class BenchmarkRunner(HitRateMixin):
         orphaned, avoiding 'Task was destroyed but it is pending' warnings.
         """
         self._shutdown = True
+        if self._hitrate_runner is not None:
+            await self._hitrate_runner.shutdown_and_save()
+            return
         for task in self._user_tasks:
             if not task.done():
                 task.cancel()

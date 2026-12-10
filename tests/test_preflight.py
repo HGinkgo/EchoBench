@@ -12,7 +12,7 @@ import asyncio
 
 import pytest
 
-import echobench.runner as runner_mod
+import echobench.runner_common as runner_mod
 from echobench.config import BenchmarkConfig
 from echobench.runner import BenchmarkRunner
 

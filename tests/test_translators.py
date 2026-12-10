@@ -6,6 +6,36 @@ import json
 
 
 class TestTranslators:
+    def test_nonstreaming_response_preserves_reasoning_and_tools(self):
+        from echobench.translators import openai_response_to_anthropic
+
+        message = openai_response_to_anthropic({
+            "id": "chat_1", "model": "m",
+            "choices": [{"message": {
+                "role": "assistant", "reasoning_content": "inspect first",
+                "content": "Reading the file.",
+                "tool_calls": [{"id": "call_1", "type": "function", "function": {
+                    "name": "read_file", "arguments": '{"path":"main.py"}',
+                }}],
+            }, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        })
+        assert message["content"] == [
+            {"type": "thinking", "thinking": "inspect first"},
+            {"type": "text", "text": "Reading the file."},
+            {"type": "tool_use", "id": "call_1", "name": "read_file", "input": {"path": "main.py"}},
+        ]
+        assert message["stop_reason"] == "tool_use"
+        assert message["usage"] == {"input_tokens": 10, "output_tokens": 5}
+
+    def test_anthropic_any_tool_choice_requires_a_tool(self):
+        from echobench.translators import anthropic_request_to_openai
+
+        converted = anthropic_request_to_openai({
+            "messages": [], "tool_choice": {"type": "any"},
+        })
+        assert converted["tool_choice"] == "required"
+
     def test_anthropic_text_to_openai(self):
         from echobench.translators import anthropic_to_openai_message
         msg = {"role": "user", "content": [{"type": "text", "text": "hello"}]}
@@ -97,3 +127,126 @@ class TestTranslators:
         assert "tool_calls" in oai[1]
         assert oai[2]["role"] == "tool"
         assert oai[2]["tool_call_id"] == "c1"
+
+    def test_anthropic_request_preserves_system_images_and_multiple_tool_results(self):
+        from echobench.translators import anthropic_request_to_openai
+
+        request = anthropic_request_to_openai({
+            "system": [{"type": "text", "text": "Follow these rules."}],
+            "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "Describe this."},
+                    {"type": "image", "source": {
+                        "type": "base64", "media_type": "image/png", "data": "abc"
+                    }},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "call_a", "content": "one"},
+                    {"type": "tool_result", "tool_use_id": "call_b", "content": "two"},
+                ]},
+            ],
+            "max_tokens": 50,
+            "temperature": 0.2,
+            "stop_sequences": ["done"],
+            "tool_choice": {"type": "tool", "name": "read"},
+            "tools": [{"name": "read", "input_schema": {"type": "object"}}],
+        })
+
+        assert request["messages"][0] == {
+            "role": "system", "content": "Follow these rules."
+        }
+        user_content = request["messages"][1]["content"]
+        assert user_content[0] == {"type": "text", "text": "Describe this."}
+        assert user_content[1]["image_url"]["url"] == "data:image/png;base64,abc"
+        assert [message["tool_call_id"] for message in request["messages"][2:]] == [
+            "call_a", "call_b"
+        ]
+        assert request["max_tokens"] == 50
+        assert request["temperature"] == 0.2
+        assert request["stop"] == ["done"]
+        assert request["tools"][0]["function"]["name"] == "read"
+        assert request["tool_choice"] == {
+            "type": "function", "function": {"name": "read"}
+        }
+
+    def test_tool_result_keeps_multimodal_content(self):
+        from echobench.translators import anthropic_to_openai_message
+        message = anthropic_to_openai_message({
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": "call_1",
+                "content": [
+                    {"type": "text", "text": "screenshot"},
+                    {"type": "image", "source": {
+                        "type": "base64", "media_type": "image/jpeg", "data": "xyz"
+                    }},
+                ],
+            }],
+        })
+        assert message["role"] == "tool"
+        assert message["content"][0] == {"type": "text", "text": "screenshot"}
+        assert message["content"][1]["image_url"]["url"] == "data:image/jpeg;base64,xyz"
+
+    def test_anthropic_thinking_block_is_preserved(self):
+        from echobench.translators import anthropic_to_openai_message
+        message = anthropic_to_openai_message({
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "reasoning"},
+                {"type": "text", "text": "answer"},
+            ],
+        })
+        assert message["reasoning_content"] == "reasoning"
+        assert message["content"] == "answer"
+
+    def test_anthropic_stream_events_close_blocks_before_message_delta(self):
+        from echobench.translators import (
+            StreamingToolCallAccumulator,
+            openai_chunk_to_anthropic_events,
+        )
+
+        accumulator = StreamingToolCallAccumulator()
+        events, started = openai_chunk_to_anthropic_events(
+            {"choices": [{"delta": {"content": "answer"}}]},
+            "msg_1", "model", accumulator, False,
+        )
+        assert started
+        assert [event["event"] for event in events] == [
+            "message_start", "content_block_start", "content_block_delta"
+        ]
+        events, _ = openai_chunk_to_anthropic_events(
+            {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            "msg_1", "model", accumulator, started,
+        )
+        assert [event["event"] for event in events] == [
+            "content_block_stop", "message_delta"
+        ]
+
+    def test_streamed_tool_name_fragments_are_accumulated(self):
+        from echobench.translators import (
+            StreamingToolCallAccumulator,
+            openai_chunk_to_anthropic_events,
+        )
+
+        accumulator = StreamingToolCallAccumulator()
+        _, started = openai_chunk_to_anthropic_events(
+            {"choices": [{"delta": {"tool_calls": [{
+                "index": 0, "id": "call_1", "function": {"name": "read"}
+            }]}}]},
+            "msg_1", "model", accumulator, False,
+        )
+        events, _ = openai_chunk_to_anthropic_events(
+            {"choices": [{"delta": {"tool_calls": [{
+                "index": 0, "function": {"name": "_file", "arguments": "{}"}
+            }]}}]},
+            "msg_1", "model", accumulator, started,
+        )
+        block_start = next(event for event in events if event["event"] == "content_block_start")
+        assert block_start["data"]["content_block"]["name"] == "read_file"
+        events, _ = openai_chunk_to_anthropic_events(
+            {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+            "msg_1", "model", accumulator, started,
+        )
+        message_delta = next(event for event in events if event["event"] == "message_delta")
+        assert message_delta["data"]["delta"]["stop_reason"] == "tool_use"

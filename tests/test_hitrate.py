@@ -72,6 +72,40 @@ def test_boundary_tokens_differ_per_request():
     assert len(tails) == 5  # all unique
 
 
+def test_local_tokenizer_verifies_chat_template_lengths_and_shared_prefix():
+    import os
+
+    pytest.importorskip("transformers")
+    from echobench.tokenizer import TokenizerManager
+
+    tokenizer_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "tokenizers", "qwen3-0.6b",
+    )
+    if not os.path.isdir(tokenizer_path):
+        pytest.skip("bundled tokenizer fixture missing")
+    tokenizer_manager = TokenizerManager(tokenizer_path)
+    requests = build_hitrate_requests(
+        num_requests=4,
+        input_len=128,
+        prefix_len=64,
+        prefix_num=1,
+        tokenizer_manager=tokenizer_manager,
+        seed=7,
+    )
+    assert all(
+        tokenizer_manager.count_chat_tokens([
+            {"role": "user", "content": request.measure_prompt}
+        ]) == 128
+        for request in requests
+    )
+    shared_prefix_lengths = {
+        request.shared_prefix_tokens for request in requests
+    }
+    assert min(shared_prefix_lengths) == 67
+    assert max(shared_prefix_lengths) <= 68
+
+
 def test_validation_prefix_num_too_large():
     with pytest.raises(ValueError, match="prefix_num .* must be <= num_requests"):
         build_hitrate_requests(
@@ -92,6 +126,42 @@ def test_target_hit_rate():
     assert target_hit_rate(50, 100) == 0.5
     assert target_hit_rate(0, 100) == 0.0
     assert target_hit_rate(50, 0) == 0.0
+
+
+def test_zero_hit_rate_and_explicit_zero_prefix_are_valid():
+    from echobench.config import BenchmarkConfig
+
+    for prefix_options in ({"hit_rate": 0.0}, {"prefix_len": 0}):
+        config = BenchmarkConfig(
+            endpoint="http://x",
+            model="m",
+            mode="hitrate",
+            input_len=100,
+            num_requests=4,
+            **prefix_options,
+        )
+        assert config.validate() == []
+
+
+def test_zero_prefix_builds_cold_cache_requests():
+    tokenizer_manager = _mock_tm()
+    tokenizer_manager.generate_random_content.side_effect = lambda token_count: (
+        ""
+        if token_count <= 0
+        else "".join(random.choice("abcdefghij") for _ in range(token_count * 4))
+    )
+    requests = build_hitrate_requests(
+        num_requests=4,
+        input_len=100,
+        prefix_len=0,
+        prefix_num=1,
+        tokenizer_manager=tokenizer_manager,
+        seed=1,
+    )
+
+    assert all(request.prefill_prompt == "" for request in requests)
+    assert all(request.prefix_len == 0 for request in requests)
+    assert len({request.measure_prompt for request in requests}) == 4
 
 
 def test_boundary_tokens_constant():

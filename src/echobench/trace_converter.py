@@ -37,14 +37,16 @@ logger = logging.getLogger("echobench")
 # ── Hash helpers (same scheme as the trace simulator) ─────────────────────────
 
 def block_hashes(text: str, block_size: int = 64) -> List[int]:
-    """Map text to block-level hash ids (64-token ≈ 256-char blocks)."""
+    """Map text to prefix-aware block hashes (64-token ≈ 256-char blocks)."""
     chars = list(text)
     step = max(1, block_size * 4)
     blocks = [chars[i:i + step] for i in range(0, len(chars), step)]
     out = []
+    parent = b""
     for b in blocks:
-        digest = hashlib.sha256("".join(b).encode("utf-8")).hexdigest()
-        out.append(int(digest[:12], 16))
+        digest = hashlib.sha256(parent + "".join(b).encode("utf-8")).digest()
+        out.append(int(digest.hex()[:12], 16))
+        parent = digest
     return out
 
 
@@ -66,6 +68,14 @@ def _message_wire_text(m: Dict) -> str:
         if isinstance(tc, dict):
             parts.append(json.dumps(tc, ensure_ascii=False))
     return " ".join(parts)
+
+
+def _messages_wire_text(messages: List[Dict]) -> str:
+    """Serialize message boundaries and roles before creating prefix hashes."""
+    return "".join(
+        f"<|{message.get('role', '')}|>\n{_message_wire_text(message)}\n"
+        for message in messages
+    )
 
 
 def estimate_messages_tokens(msgs: List[Dict], per_message_overhead: int = 4) -> int:
@@ -184,19 +194,14 @@ def convert_claude_code_file(
     requests = claude_turns_to_requests(turns, max_requests=max_requests)
 
     trace_lines: List[Dict] = []
-    cumulative: List[int] = []
     for request in requests:
         msgs = request["messages"]
         # Token estimate over the full wire payload (tool blocks included).
         total_tokens = estimate_messages_tokens(msgs)
-        # Unique cumulative prefix hashes (grows across turns).
-        for m in msgs:
-            for h in block_hashes(_message_wire_text(m), block_size):
-                if h not in cumulative:
-                    cumulative.append(h)
+        hashes = block_hashes(_messages_wire_text(msgs), block_size)
         trace_lines.append({
             "block_size": block_size,
-            "hash_ids": list(cumulative),
+            "hash_ids": hashes,
             "input_length": max(1, total_tokens),
             "user_id": session_id,
             "messages": msgs,
@@ -265,15 +270,11 @@ def load_sharegpt_jsonl(path: str, session_id: int = 0,
 
 
 def _sharegpt_line(msgs: List[Dict], block_size: int, session_id: int) -> Optional[Dict]:
-    cumulative: List[int] = []
     total_tokens = estimate_messages_tokens(msgs)
-    for m in msgs:
-        for h in block_hashes(_message_wire_text(m), block_size):
-            if h not in cumulative:
-                cumulative.append(h)
+    hashes = block_hashes(_messages_wire_text(msgs), block_size)
     return {
         "block_size": block_size,
-        "hash_ids": list(cumulative),
+        "hash_ids": hashes,
         "input_length": max(1, total_tokens),
         "user_id": session_id,
         "messages": msgs,
@@ -292,15 +293,10 @@ def load_openai_style_jsonl(path: str, session_id: int = 0,
         msgs = obj.get("messages")
         if not msgs:
             continue
-        cumulative: List[int] = []
         total_tokens = estimate_messages_tokens(msgs)
-        for m in msgs:
-            for h in block_hashes(_message_wire_text(m), block_size):
-                if h not in cumulative:
-                    cumulative.append(h)
         out.append({
             "block_size": block_size,
-            "hash_ids": list(cumulative),
+            "hash_ids": block_hashes(_messages_wire_text(msgs), block_size),
             "input_length": max(1, total_tokens),
             "user_id": session_id,
             "messages": msgs,

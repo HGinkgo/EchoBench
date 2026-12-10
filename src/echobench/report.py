@@ -394,7 +394,10 @@ def _md_summary_table(result: Dict) -> str:
         lines.append(f"| Errors | {s.get('error_count', 0)} |")
         lines.append(f"| Target Hit Rate | {s.get('target_hit_rate', 0)*100:.1f}% |")
         measured = s.get("measured_hit_rate")
-        lines.append(f"| Measured Hit Rate | {measured*100:.2f}%" if measured else "| Measured Hit Rate | N/A |")
+        lines.append(
+            f"| Measured Hit Rate | {measured*100:.2f}%"
+            if measured is not None else "| Measured Hit Rate | N/A |"
+        )
         for key in ("ttft", "e2e_latency", "tpot"):
             pct = s.get(key, {})
             if pct:
@@ -491,7 +494,7 @@ def _md_summary_table(result: Dict) -> str:
 
 
 def _md_ascii_chart(result: Dict) -> str:
-    """ASCII bar chart for TTFT scaling (scenario mode with multiple users)."""
+    """ASCII bar chart of per-user TTFT within one scenario run."""
     mode = result.get("summary", {}).get("mode", "scenario")
     if mode != "scenario":
         return ""
@@ -500,42 +503,15 @@ def _md_ascii_chart(result: Dict) -> str:
     if len(users) < 2:
         return ""
 
-    lines = ["## TTFT Scaling (P50)", "", "```"]
+    lines = ["## Per-user TTFT (P50)", "", "```"]
     ttft_vals = [u.get("aggregate", {}).get("ttft", {}).get("P50", 0) or 0 for u in users]
     max_ttft = max(ttft_vals) if ttft_vals else 1
     for i, u in enumerate(users):
         v = ttft_vals[i]
         bar = _bar(v, max_ttft, width=30)
-        label = u.get("user_id", 0) + 1  # 1-based user count
-        lines.append(f"  {label:2d} user(s) | {bar} {_fmt_ms(v)}")
+        user_id = u.get("user_id", i)
+        lines.append(f"  User {user_id:2d} | {bar} {_fmt_ms(v)}")
     lines.append("```")
-    lines.append("")
-    return "\n".join(lines)
-
-
-def _md_concurrency_efficiency(result: Dict) -> str:
-    """Concurrency scaling efficiency table (scenario mode)."""
-    mode = result.get("summary", {}).get("mode", "scenario")
-    if mode != "scenario":
-        return ""
-
-    users = result.get("users", [])
-    if len(users) < 2:
-        return ""
-
-    lines = [
-        "## Concurrency Scaling", "",
-        "| Users | Total tok/s | Per-user tok/s | Efficiency |",
-        "|-------|------------|----------------|------------|",
-    ]
-    thru_vals = [u.get("aggregate", {}).get("throughput_tok_s", 0) or 0 for u in users]
-    base = thru_vals[0] if thru_vals else 0
-    for i, u in enumerate(users):
-        n = u["user_id"] + 1
-        per = thru_vals[i]
-        total = per * n
-        eff = (per / base * 100) if base else 0
-        lines.append(f"| {n} | {total:.1f} | {per:.1f} | {eff:.0f}% |")
     lines.append("")
     return "\n".join(lines)
 
@@ -576,7 +552,6 @@ def generate_report(result: Dict, output_path: Optional[str] = None) -> str:
         _md_findings(findings),
         _md_summary_table(result),
         _md_ascii_chart(result),
-        _md_concurrency_efficiency(result),
         _md_methodology(),
     ]
     md = "\n".join(s for s in sections if s)

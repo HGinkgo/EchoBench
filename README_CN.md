@@ -385,17 +385,30 @@ tail -n1 echobench_history.jsonl | jq '.summary.prefix_cache_token_hit_rate'
 | 模块 | 职责 |
 |------|------|
 | `cli.py` | argparse 入口；模式分发；子命令（report/compare/trace-convert）；退出码 |
+| `cli_modes.py` | record、replay、trace 模式的执行流程 |
 | `config.py` | `BenchmarkConfig`；分层配置（CLI > env > YAML）；校验 |
 | `context_profiles.py` | 命名上下文档位与套件 |
-| `runner.py` | `BenchmarkRunner`：scenario/hitrate 编排、结果落盘 |
+| `runner.py` | `BenchmarkRunner`：scenario 编排与模式分发 |
+| `hitrate_runner.py` | 前缀缓存命中率压测、请求生命周期与部分结果保存 |
+| `runner_common.py` | EvalScope 客户端、预检查与错误处理公共逻辑 |
+| `result_writer.py` | JSON 结果、JSONL 历史及 Markdown 报告写入 |
+| `runner_output.py` | 场景压测终端汇总报告渲染 |
+| `hitrate_output.py` | 命中率压测汇总表与性能分位数展示 |
 | `context.py` | `UserContext`：上下文组装 + 带死循环防护的压缩 |
 | `scheduler.py` | burst/steady/Poisson 用户到达生成器 |
 | `player.py` | `ReplayPlayer`：流式回放引擎（live/verbatim、会话级并发） |
-| `trace_simulator.py` | 前缀缓存模拟（LRU/FIFO、预算扫描）+ trace 真实回放（复用 player） |
+| `trace_simulator.py` | 离线前缀缓存模拟（LRU/FIFO、预算扫描） |
+| `trace_models.py` | trace 请求与统计信息共享数据模型 |
+| `trace_replay.py` | 含 messages 的 trace 真实请求回放 |
 | `trace_converter.py` | 外部 trace 转换（Claude Code / ShareGPT / OpenAI） |
 | `recorder.py` | 录制代理（FastAPI，Anthropic↔OpenAI 在线翻译） |
-| `translators.py` | Anthropic↔OpenAI 消息/工具/SSE 翻译、端点归一化 |
-| `system_metrics.py` | Prometheus 轮询、前缀缓存差值计算（HBM+外部、按引擎） |
+| `recording_app.py` | OpenAI 与 Anthropic 代理请求的 FastAPI 路由 |
+| `recording_report.py` | 录制统计与退出摘要 |
+| `translators.py` | Anthropic↔OpenAI 消息/工具翻译、端点归一化 |
+| `streaming_translators.py` | OpenAI 流式 chunk 到 Anthropic SSE 事件的转换 |
+| `metrics_parser.py` | Prometheus 文本解析、后端指标映射、端点样本合并 |
+| `metrics_delta.py` | 前缀缓存计数器差值与按引擎命中率计算 |
+| `system_metrics.py` | Prometheus 轮询与前缀缓存指标采集 |
 | `mock_server.py` | 独立模拟 LLM 服务（trie 前缀缓存、`/metrics`） |
 | `report.py` | Markdown 报告、结论、对比 |
 

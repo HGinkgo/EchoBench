@@ -124,6 +124,15 @@ class TestPrefixCacheSim:
         assert result.miss_tokens > 0
         assert result.speedup == 1.0
 
+    def test_prefix_cache_stops_reusing_blocks_after_first_miss(self):
+        from echobench.trace_simulator import TraceEntry, simulate_trace
+        entries = [
+            TraceEntry(index=0, hash_ids=[1, 2], input_length=128, block_size=64),
+            TraceEntry(index=1, hash_ids=[3, 2], input_length=128, block_size=64),
+        ]
+        result = simulate_trace(entries, budget_tokens=1024, policy="lru", block_size=64)
+        assert result.hit_tokens == 0
+
     def test_full_hit_on_repeated_prefix(self):
         """Second request with same prefix gets full hits."""
         from echobench.trace_simulator import TraceEntry, simulate_trace

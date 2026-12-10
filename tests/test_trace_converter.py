@@ -138,7 +138,7 @@ class TestCarniceConverter:
         ]}
         path = tmp_path / "growth.jsonl"
         _write_jsonl(path, [line])
-        out = convert_file(str(path), max_requests=3)
+        out = convert_file(str(path), max_requests=3, block_size=1)
         assert len(out) == 3
         assert len(out[0]["messages"]) == 2
         assert len(out[2]["messages"]) == 6
@@ -205,6 +205,13 @@ class TestHashes:
     def test_block_hashes_differs(self):
         from echobench.trace_converter import block_hashes
         assert block_hashes("aaaa") != block_hashes("bbbb")
+
+    def test_block_hashes_include_parent_prefix(self):
+        from echobench.trace_converter import block_hashes
+        left = block_hashes("prefix-a" + "same-tail" * 8, block_size=1)
+        right = block_hashes("prefix-b" + "same-tail" * 8, block_size=1)
+        assert left[:1] == right[:1]
+        assert left[1:] != right[1:]
 
     def test_text_len(self):
         from echobench.trace_converter import text_len

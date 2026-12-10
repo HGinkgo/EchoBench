@@ -125,9 +125,8 @@ class TestReportRows:
         """Every scenario summary row keeps its trailing columns."""
         from echobench.report import generate_report
         md = generate_report(_scenario_result())
-        # Only the Summary table's user rows (exclude the concurrency-scaling
-        # table which also has "| 1 |" rows).
-        summary_section = md.split("## Summary")[1].split("## TTFT Scaling")[0]
+        # Only the Summary table's user rows.
+        summary_section = md.split("## Summary")[1].split("## Per-user TTFT")[0]
         data_rows = [line for line in summary_section.splitlines()
                      if line.startswith("| 0 ") or line.startswith("| 1 ")]
         assert data_rows, "user rows missing"
@@ -137,6 +136,17 @@ class TestReportRows:
             # E2E, tok/s, comp, succ, fail must all be present.
             assert "1500" in cells[5], f"E2E column missing: {row!r}"
             assert cells[6] == "45.0" or cells[6] == "40.0", f"tok/s missing: {row!r}"
+
+    def test_scenario_report_does_not_infer_concurrency_from_user_ids(self):
+        from echobench.report import generate_report
+
+        md = generate_report(_scenario_result())
+
+        assert "## Per-user TTFT (P50)" in md
+        assert "User  0 |" in md
+        assert "User  1 |" in md
+        assert "Concurrency Scaling" not in md
+        assert "Efficiency" not in md
 
     def test_scenario_ttft_not_labeled_replay(self):
         """Scenario reports must NOT contain 'Real replay TTFT' rows."""
@@ -195,13 +205,12 @@ class TestReportRows:
         ttft_lines = [line for line in findings.splitlines() if "TTFT" in line]
         assert len(ttft_lines) == 1, f"duplicate TTFT findings: {ttft_lines}"
 
-    def test_ascii_chart_1based_label(self):
-        """TTFT scaling chart uses 1-based user counts."""
+    def test_ascii_chart_uses_user_ids(self):
+        """Per-user TTFT chart keeps the scenario user identifiers."""
         from echobench.report import generate_report
         md = generate_report(_scenario_result())
-        assert "1 user(s)" in md
-        assert "2 user(s)" in md
-        assert "0 users" not in md
+        assert "User  0 |" in md
+        assert "User  1 |" in md
 
 
 class TestCompareRows:

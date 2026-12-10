@@ -41,6 +41,7 @@ class BenchmarkConfig:
     hit_rate: Optional[float] = None  # target fraction that's shared [0,1); derives prefix_len
     prefix_num: int = 1            # number of DISTINCT prefixes (requests-per-prefix = N//prefix_num)
     prefill: bool = True           # inject prefixes into cache before measuring
+    cache_block_size: int = 16     # backend KV-cache block/page size in tokens
     concurrency: int = 1           # in-flight requests during measure phase (closed-loop)
     seed: int = 0                  # reproducibility seed for prompt construction
 
@@ -230,11 +231,13 @@ class BenchmarkConfig:
 
         return args
 
-    def to_dict(self) -> dict:
-        """Serialize the *public* config (excludes derived internal fields)."""
+    def to_dict(self, redact_secrets: bool = True) -> dict:
+        """Serialize the public config, redacting credentials by default."""
         d = dataclasses.asdict(self)
         d.pop("arrival_mode", None)
         d.pop("arrival_param", None)
+        if redact_secrets and d.get("api_key"):
+            d["api_key"] = "***"
         return d
 
     def validate(self) -> list[str]:
@@ -271,6 +274,8 @@ class BenchmarkConfig:
 
         if self.mode == "hitrate":
             from echobench.hitrate import BOUNDARY_TOKENS
+            if self.concurrency < 1:
+                problems.append("hitrate: concurrency must be >= 1.")
             if self.num_requests < 1:
                 problems.append("hitrate: num_requests must be >= 1.")
             if self.input_len < 1:
@@ -284,6 +289,8 @@ class BenchmarkConfig:
                     f"hitrate: prefix_num ({self.prefix_num}) must be <= "
                     f"num_requests ({self.num_requests})."
                 )
+            if self.cache_block_size < 1:
+                problems.append("hitrate: cache_block_size must be >= 1.")
             if self.hit_rate is not None and not (0.0 <= self.hit_rate < 1.0):
                 problems.append("hitrate: hit_rate must be in [0, 1).")
             plen = self.prefix_len
@@ -304,8 +311,14 @@ class BenchmarkConfig:
             if not self.upstream_endpoint:
                 problems.append("record: --upstream-endpoint is required.")
         if self.mode == "replay":
+            if self.concurrency < 1:
+                problems.append("replay: concurrency must be >= 1.")
             if not self.recording:
                 problems.append("replay: --recording (JSONL path) is required.")
+            if not self.endpoint:
+                problems.append("replay: --endpoint is required.")
+            if not self.model:
+                problems.append("replay: --model is required.")
             if self.history_mode not in ("live", "verbatim"):
                 problems.append(f"replay: history_mode must be 'live' or 'verbatim', got {self.history_mode!r}.")
             if self.replay_schedule not in ("asap", "recorded"):
@@ -426,10 +439,10 @@ def build_config(cli_args: dict, yaml_path: str = "") -> BenchmarkConfig:
 
     CLI args (explicitly passed) > environment variables > YAML > defaults.
     """
-    env = load_env_config()
-    merged = {**env}
+    merged = {}
     if yaml_path:
         merged.update(load_yaml_config(yaml_path))
+    merged.update(load_env_config())
 
     # CLI args override (only non-None values).
     for k, v in cli_args.items():

@@ -120,13 +120,14 @@ echobench --mode hitrate \
   --endpoint http://localhost:8000/v1 --model Qwen3-32B \
   --tokenizer /mnt/model/Qwen3-32B \
   --num-requests 100 --input-len 4096 --output-len 128 \
+  --cache-block-size 16 \
   --hit-rate 0.5 \                  # target 50% (or --prefix-len 2048)
   --prefix-num 10 \
   --metrics-endpoint http://localhost:8000/metrics --backend vllm \
   --reset-cache
 ```
 
-The summary prints **TARGET vs MEASURED** hit rate (measured from the backend's token counters — `vllm:prefix_cache_hits_total`/`queries_total` or `sglang:cached_tokens_total`/`prompt_tokens_total` — as start/end deltas) plus a per-engine breakdown.
+The request builder counts the loaded tokenizer's chat template, adjusts each prompt to the requested total token length, and checks the shared prefix against the actual token IDs. The expected hit rate accounts for complete cache blocks using `--cache-block-size`, which should match the serving engine's KV-cache block or page size. The summary prints **EXPECTED vs MEASURED** hit rate (measured from the backend's token counters — `vllm:prefix_cache_hits_total`/`queries_total` or `sglang:cached_tokens_total`/`prompt_tokens_total` — as start/end deltas) plus a per-engine breakdown.
 
 `--hit-rate 0` (or `--prefix-len 0`) builds a **cold-cache baseline**: no shared prefix, no prefill phase, every request unique.
 
@@ -404,17 +405,30 @@ tail -n1 echobench_history.jsonl | jq '.summary.prefix_cache_token_hit_rate'
 | Module | Role |
 |--------|------|
 | `cli.py` | Argparse entry point; mode dispatch; subcommands (report/compare/trace-convert); exit codes |
+| `cli_modes.py` | Runtime workflows for record, replay, and trace modes |
 | `config.py` | `BenchmarkConfig` dataclass; layered config (CLI > env > YAML); validation |
 | `context_profiles.py` | Named context profiles + suites |
-| `runner.py` | `BenchmarkRunner`: scenario/hitrate orchestration, results finalization |
+| `runner.py` | `BenchmarkRunner`: scenario orchestration and mode dispatch |
+| `hitrate_runner.py` | Prefix-cache hit-rate execution, request lifecycle, and partial-result saving |
+| `runner_common.py` | Shared EvalScope client, preflight, and error helpers |
+| `result_writer.py` | JSON result, JSONL history, and Markdown artifact writing |
+| `runner_output.py` | Scenario benchmark console summary rendering |
+| `hitrate_output.py` | Hit-rate summary tables and performance percentiles |
 | `context.py` | `UserContext`: context assembly + compaction with infinite-loop guard |
 | `scheduler.py` | Burst/steady/Poisson user arrival generators |
 | `player.py` | `ReplayPlayer`: streaming replay engine (live/verbatim, session-aware concurrency) |
-| `trace_simulator.py` | Prefix-cache simulation (LRU/FIFO, budget sweep) + trace replay (via player) |
+| `trace_simulator.py` | Offline prefix-cache simulation (LRU/FIFO, budget sweep) |
+| `trace_models.py` | Shared trace request and statistics data models |
+| `trace_replay.py` | Real-request replay for message-bearing traces |
 | `trace_converter.py` | External trace conversion (Claude Code / ShareGPT / OpenAI) |
 | `recorder.py` | Recording proxy (FastAPI, Anthropic↔OpenAI translation on the fly) |
-| `translators.py` | Anthropic↔OpenAI message/tool/SSE translation, endpoint normalization |
-| `system_metrics.py` | Prometheus polling, prefix-cache delta math (HBM+external, per-engine) |
+| `recording_app.py` | FastAPI routes for OpenAI and Anthropic proxy requests |
+| `recording_report.py` | Recording statistics and shutdown summary |
+| `translators.py` | Anthropic↔OpenAI message and tool translation, endpoint normalization |
+| `streaming_translators.py` | OpenAI chunk to Anthropic SSE event translation |
+| `metrics_parser.py` | Prometheus exposition parsing, backend metric maps, endpoint sample merging |
+| `metrics_delta.py` | Prefix-cache counter delta and per-engine hit-rate calculations |
+| `system_metrics.py` | Prometheus polling and prefix-cache metric collection |
 | `mock_server.py` | Standalone mock LLM server (trie prefix cache, `/metrics`) |
 | `report.py` | Markdown reports, verdicts, comparisons |
 
